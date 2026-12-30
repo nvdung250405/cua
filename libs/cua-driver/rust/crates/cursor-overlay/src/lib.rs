@@ -13,6 +13,7 @@ pub mod annotations;
 pub mod capture_exclusion;
 pub mod host;
 pub mod raster;
+pub mod review_hud;
 pub mod settings;
 pub mod state;
 pub mod tools;
@@ -33,6 +34,11 @@ pub use host::{
 pub use raster::{
     sanitize_overlay_text, sanitize_session_label, session_fill, Pose, Tile, BADGE_CENTER_X,
     BADGE_HEIGHT, BADGE_MAX_WIDTH, BADGE_TOP,
+};
+pub use review_hud::{
+    is_review_hud_tile_key, review_hud_tile_key, ReviewHudRequest, ReviewPauseHud,
+    DEFAULT_REVIEW_CONFIRM_LABEL, DEFAULT_REVIEW_REJECT_LABEL, MAX_REVIEW_BUTTON_LABEL_CHARS,
+    MAX_REVIEW_SUMMARY_CHARS, MAX_REVIEW_TITLE_CHARS, REVIEW_HUD_TILE_PREFIX,
 };
 pub use state::{ease_out, GLIDE_SECS};
 

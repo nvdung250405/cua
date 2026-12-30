@@ -37,10 +37,12 @@ pub fn hud_tile_key(session: &str) -> SessionKey {
     format!("{HUD_TILE_PREFIX}{session}")
 }
 
-/// Whether `key` identifies a synthetic annotation or HUD tile rather than an
-/// agent cursor tile.
+/// Whether `key` identifies a synthetic annotation, HUD banner, or
+/// `ReviewPause` HUD tile rather than an agent cursor tile.
 pub fn is_annotation_or_hud_tile_key(key: &str) -> bool {
-    key.starts_with(ANNOTATION_TILE_PREFIX) || key.starts_with(HUD_TILE_PREFIX)
+    key.starts_with(ANNOTATION_TILE_PREFIX)
+        || key.starts_with(HUD_TILE_PREFIX)
+        || crate::review_hud::is_review_hud_tile_key(key)
 }
 
 /// Whether a desktop rectangle `[x, y, width, height]` is finite with positive

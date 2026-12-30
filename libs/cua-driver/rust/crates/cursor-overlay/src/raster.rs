@@ -39,6 +39,11 @@ const MIN_ANNOTATION_SIDE: u32 = 16;
 const MAX_ANNOTATION_SIDE: u32 = 2048;
 const MIN_HUD_MAX_WIDTH: u32 = 120;
 const MAX_HUD_MAX_WIDTH: u32 = 1200;
+const MIN_REVIEW_HUD_WIDTH: u32 = 280;
+const MAX_REVIEW_HUD_WIDTH: u32 = 640;
+const REVIEW_BUTTON_MIN_WIDTH: f32 = 88.0;
+const REVIEW_BUTTON_HEIGHT: f32 = 34.0;
+const REVIEW_BUTTON_GAP: f32 = 14.0;
 const MAX_TILE_PIXEL_DIM: u32 = 4096;
 /// Room for the arrow and the widest ripple around the hotspot.
 const REACH: f32 = 26.0;
@@ -190,6 +195,28 @@ pub(crate) struct HudTextLook {
     pub text: String,
     pub max_width: u32,
     pub scale: f32,
+}
+
+/// Everything that decides a `ReviewPause` HUD tile's pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReviewHudLook {
+    pub title: String,
+    pub summary: String,
+    pub remaining_secs: u64,
+    pub tone: OverlayTone,
+    pub confirm_label: String,
+    pub reject_label: String,
+    pub max_width: u32,
+    pub scale: f32,
+}
+
+/// Rasterized `ReviewPause` HUD plus the logical-point button rectangles
+/// relative to the tile's top-left corner.
+#[derive(Debug)]
+pub(crate) struct ReviewHudRaster {
+    pub raster: Raster,
+    pub confirm_rect_logical: [f64; 4],
+    pub reject_rect_logical: [f64; 4],
 }
 
 /// Strip ANSI CSI/OSC escape sequences and non-whitespace control characters.
@@ -993,6 +1020,345 @@ pub(crate) fn rasterize_hud_text(look: &HudTextLook) -> Raster {
     }
 }
 
+fn measure_layout_bounds(layout: &Layout) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for glyph in layout.glyphs() {
+        if glyph.width > 0 && glyph.height > 0 {
+            min_x = min_x.min(glyph.x);
+            min_y = min_y.min(glyph.y);
+            max_x = max_x.max(glyph.x + glyph.width as f32);
+            max_y = max_y.max(glyph.y + glyph.height as f32);
+        }
+    }
+    if max_x > min_x && max_y > min_y {
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    } else {
+        None
+    }
+}
+
+fn draw_layout_white(
+    pixmap: &mut Pixmap,
+    font: &fontdue::Font,
+    layout: &Layout,
+    origin_x: f32,
+    origin_y: f32,
+) {
+    for glyph in layout.glyphs() {
+        if glyph.width == 0 || glyph.height == 0 {
+            continue;
+        }
+        let (metrics, coverage) = font.rasterize_config(glyph.key);
+        let gx = (origin_x + glyph.x).round() as i32;
+        let gy = (origin_y + glyph.y).round() as i32;
+        blend_white(pixmap, (gx, gy), metrics.width, &coverage);
+    }
+}
+
+fn layout_single_line(
+    font: &fontdue::Font,
+    text: &str,
+    font_size: f32,
+    max_width_px: f32,
+) -> Option<(Layout, f32, f32, f32, f32)> {
+    let mut candidate = text.to_owned();
+    let usable = max_width_px.max(24.0);
+    loop {
+        let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
+        layout.reset(&LayoutSettings::default());
+        layout.append(&[font], &TextStyle::new(&candidate, font_size, 0));
+        let (min_x, min_y, w, h) = measure_layout_bounds(&layout)?;
+        if w <= usable {
+            return Some((layout, min_x, min_y, w, h));
+        }
+        let kept = candidate.trim_end_matches('…');
+        let cut = kept.char_indices().next_back()?.0;
+        if cut == 0 {
+            return Some((layout, min_x, min_y, w.min(usable), h));
+        }
+        candidate = format!("{}…", &kept[..cut]);
+    }
+}
+
+/// Render a high-contrast WCAG 2.2 AA `ReviewPause` confirmation card with
+/// non-overlapping Confirm and Reject buttons (`>= 88 x 32` pt, gap `>= 12` pt)
+/// and return exact logical-point button rectangles relative to the tile origin.
+pub(crate) fn rasterize_review_hud(look: &ReviewHudLook) -> ReviewHudRaster {
+    let scale = sane_scale(f64::from(look.scale)).min(4.0) as f32;
+    let max_card_w = look
+        .max_width
+        .clamp(MIN_REVIEW_HUD_WIDTH, MAX_REVIEW_HUD_WIDTH) as f32;
+
+    let outer_margin = 3.0_f32;
+    let pad_x = 16.0_f32;
+    let pad_y = 14.0_f32;
+    let header_h = 24.0_f32;
+    let row_gap = 10.0_f32;
+    let buttons_top_gap = 14.0_f32;
+    let countdown_pill_h = 22.0_f32;
+    let countdown_pad_x = 8.0_f32;
+
+    let card_w = max_card_w.clamp(MIN_REVIEW_HUD_WIDTH as f32, MAX_REVIEW_HUD_WIDTH as f32);
+    let inner_w = (card_w - 2.0 * pad_x).max(2.0 * REVIEW_BUTTON_MIN_WIDTH + REVIEW_BUTTON_GAP);
+    let inner_w_px = inner_w * scale;
+
+    let countdown_text = format!("{}s", look.remaining_secs);
+    let title_text = sanitize_overlay_text(&look.title, crate::review_hud::MAX_REVIEW_TITLE_CHARS)
+        .unwrap_or_else(|| "Review Required".to_owned());
+    let summary_text =
+        sanitize_overlay_text(&look.summary, crate::review_hud::MAX_REVIEW_SUMMARY_CHARS)
+            .unwrap_or_else(|| "Confirm before continuing".to_owned());
+    let confirm_text = sanitize_overlay_text(
+        &look.confirm_label,
+        crate::review_hud::MAX_REVIEW_BUTTON_LABEL_CHARS,
+    )
+    .unwrap_or_else(|| crate::review_hud::DEFAULT_REVIEW_CONFIRM_LABEL.to_owned());
+    let reject_text = sanitize_overlay_text(
+        &look.reject_label,
+        crate::review_hud::MAX_REVIEW_BUTTON_LABEL_CHARS,
+    )
+    .unwrap_or_else(|| crate::review_hud::DEFAULT_REVIEW_REJECT_LABEL.to_owned());
+
+    let countdown_laid = font().and_then(|f| {
+        layout_single_line(f, &countdown_text, 11.5 * scale, 72.0 * scale)
+    });
+    let countdown_pill_w = countdown_laid
+        .as_ref()
+        .map_or(40.0, |(_, _, _, w, _)| (*w / scale + 2.0 * countdown_pad_x).max(38.0));
+
+    let title_max_px = ((inner_w - countdown_pill_w - 10.0).max(80.0)) * scale;
+    let title_laid =
+        font().and_then(|f| layout_single_line(f, &title_text, 13.5 * scale, title_max_px));
+
+    let mut summary_layout = Layout::new(CoordinateSystem::PositiveYDown);
+    let mut summary_bounds: Option<(f32, f32, f32, f32)> = None;
+    if let Some(f) = font() {
+        summary_layout.reset(&LayoutSettings {
+            max_width: Some(inner_w_px),
+            line_height: 1.28,
+            ..LayoutSettings::default()
+        });
+        summary_layout.append(&[f], &TextStyle::new(&summary_text, 12.5 * scale, 0));
+        summary_bounds = measure_layout_bounds(&summary_layout);
+    }
+    let summary_h_logical = summary_bounds
+        .map_or(18.0, |(_, _, _, h)| (h / scale).max(18.0))
+        .min(220.0);
+
+    let max_btn_w = ((inner_w - REVIEW_BUTTON_GAP) / 2.0).max(REVIEW_BUTTON_MIN_WIDTH);
+    let btn_text_max_px = (max_btn_w - 20.0).max(40.0) * scale;
+    let confirm_laid =
+        font().and_then(|f| layout_single_line(f, &confirm_text, 12.5 * scale, btn_text_max_px));
+    let reject_laid =
+        font().and_then(|f| layout_single_line(f, &reject_text, 12.5 * scale, btn_text_max_px));
+
+    let confirm_w = confirm_laid
+        .as_ref()
+        .map_or(REVIEW_BUTTON_MIN_WIDTH, |(_, _, _, w, _)| {
+            (*w / scale + 24.0).clamp(REVIEW_BUTTON_MIN_WIDTH, max_btn_w)
+        });
+    let reject_w = reject_laid
+        .as_ref()
+        .map_or(REVIEW_BUTTON_MIN_WIDTH, |(_, _, _, w, _)| {
+            (*w / scale + 24.0).clamp(REVIEW_BUTTON_MIN_WIDTH, max_btn_w)
+        });
+
+    let header_y = outer_margin + pad_y;
+    let summary_y = header_y + header_h + row_gap;
+    let buttons_y = summary_y + summary_h_logical + buttons_top_gap;
+    let card_h = (buttons_y - outer_margin) + REVIEW_BUTTON_HEIGHT + pad_y;
+
+    let width = clamp_tile_dim((card_w + 2.0 * outer_margin) * scale);
+    let height = clamp_tile_dim((card_h + 2.0 * outer_margin) * scale);
+
+    let confirm_x = outer_margin + pad_x;
+    let reject_x = confirm_x + confirm_w + REVIEW_BUTTON_GAP;
+
+    let confirm_rect_logical = [
+        f64::from(confirm_x),
+        f64::from(buttons_y),
+        f64::from(confirm_w),
+        f64::from(REVIEW_BUTTON_HEIGHT),
+    ];
+    let reject_rect_logical = [
+        f64::from(reject_x),
+        f64::from(buttons_y),
+        f64::from(reject_w),
+        f64::from(REVIEW_BUTTON_HEIGHT),
+    ];
+
+    let Some(mut pixmap) = Pixmap::new(width, height) else {
+        return ReviewHudRaster {
+            raster: Raster {
+                width: 1,
+                height: 1,
+                hotspot: (0, 0),
+                pixels: vec![0, 0, 0, 0],
+            },
+            confirm_rect_logical,
+            reject_rect_logical,
+        };
+    };
+
+    let accent = tone_rgb(look.tone);
+    let draw_w = (width as f32 - 2.0 * outer_margin * scale).max(1.0);
+    let draw_h = (height as f32 - 2.0 * outer_margin * scale).max(1.0);
+    if let Some(card_rect) =
+        Rect::from_xywh(outer_margin * scale, outer_margin * scale, draw_w, draw_h)
+    {
+        if let Some(outline) = rounded_rect(card_rect, 10.0 * scale) {
+            // Deep charcoal background (#141820) for WCAG 2.2 AA contrast (> 15:1 with white text).
+            pixmap.fill_path(
+                &outline,
+                &solid([20, 24, 32], 0.96),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(
+                &outline,
+                &solid(accent, 0.92),
+                &Stroke {
+                    width: 2.0 * scale,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Countdown pill at the top-right corner of the card header.
+    let pill_left = (outer_margin + card_w - pad_x - countdown_pill_w) * scale;
+    let pill_top = header_y * scale;
+    if let Some(pill_rect) = Rect::from_xywh(
+        pill_left,
+        pill_top,
+        countdown_pill_w * scale,
+        countdown_pill_h * scale,
+    ) {
+        if let Some(outline) = pill(pill_rect) {
+            pixmap.fill_path(
+                &outline,
+                &solid([36, 44, 58], 0.98),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(
+                &outline,
+                &solid(accent, 0.85),
+                &Stroke {
+                    width: 1.2 * scale,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Confirm button: deep emerald (#167648, > 5.5:1 contrast against white label).
+    if let Some(rect) = Rect::from_xywh(
+        confirm_x * scale,
+        buttons_y * scale,
+        confirm_w * scale,
+        REVIEW_BUTTON_HEIGHT * scale,
+    ) {
+        if let Some(outline) = rounded_rect(rect, 6.0 * scale) {
+            pixmap.fill_path(
+                &outline,
+                &solid([22, 118, 72], 1.0),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(
+                &outline,
+                &solid([74, 222, 128], 0.72),
+                &Stroke {
+                    width: 1.2 * scale,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Reject button: high-contrast neutral slate (#334155, > 10:1 contrast against white label).
+    if let Some(rect) = Rect::from_xywh(
+        reject_x * scale,
+        buttons_y * scale,
+        reject_w * scale,
+        REVIEW_BUTTON_HEIGHT * scale,
+    ) {
+        if let Some(outline) = rounded_rect(rect, 6.0 * scale) {
+            pixmap.fill_path(
+                &outline,
+                &solid([51, 65, 85], 1.0),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(
+                &outline,
+                &solid([148, 163, 184], 0.90),
+                &Stroke {
+                    width: 1.2 * scale,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    if let Some(f) = font() {
+        if let Some((ref layout, min_x, min_y, _, h)) = title_laid {
+            let ox = (outer_margin + pad_x) * scale - min_x;
+            let oy = header_y * scale + ((header_h * scale - h) / 2.0).max(0.0) - min_y;
+            draw_layout_white(&mut pixmap, f, layout, ox, oy);
+        }
+        if let Some((ref layout, min_x, min_y, w, h)) = countdown_laid {
+            let ox = pill_left + ((countdown_pill_w * scale - w) / 2.0).max(0.0) - min_x;
+            let oy = pill_top + ((countdown_pill_h * scale - h) / 2.0).max(0.0) - min_y;
+            draw_layout_white(&mut pixmap, f, layout, ox, oy);
+        }
+        if let Some((min_x, min_y, _, _)) = summary_bounds {
+            let ox = (outer_margin + pad_x) * scale - min_x;
+            let oy = summary_y * scale - min_y;
+            draw_layout_white(&mut pixmap, f, &summary_layout, ox, oy);
+        }
+        if let Some((ref layout, min_x, min_y, w, h)) = confirm_laid {
+            let ox = confirm_x * scale + ((confirm_w * scale - w) / 2.0).max(0.0) - min_x;
+            let oy =
+                buttons_y * scale + ((REVIEW_BUTTON_HEIGHT * scale - h) / 2.0).max(0.0) - min_y;
+            draw_layout_white(&mut pixmap, f, layout, ox, oy);
+        }
+        if let Some((ref layout, min_x, min_y, w, h)) = reject_laid {
+            let ox = reject_x * scale + ((reject_w * scale - w) / 2.0).max(0.0) - min_x;
+            let oy =
+                buttons_y * scale + ((REVIEW_BUTTON_HEIGHT * scale - h) / 2.0).max(0.0) - min_y;
+            draw_layout_white(&mut pixmap, f, layout, ox, oy);
+        }
+    }
+
+    ReviewHudRaster {
+        raster: Raster {
+            width,
+            height,
+            hotspot: (0, 0),
+            pixels: pixmap.take(),
+        },
+        confirm_rect_logical,
+        reject_rect_logical,
+    }
+}
+
 /// Draw a glyph's coverage in white over the pixmap.
 fn blend_white(pixmap: &mut Pixmap, (x, y): (i32, i32), width: usize, coverage: &[u8]) {
     let (across, down) = (pixmap.width() as i32, pixmap.height() as i32);
@@ -1288,5 +1654,66 @@ mod tests {
         });
         assert!(empty.width > 0 && empty.height > 0);
         assert!(painted(&empty) > 0);
+    }
+
+    #[test]
+    fn rasterize_review_hud_renders_wcag_card_with_non_overlapping_buttons() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let look = ReviewHudLook {
+                title: "Confirm irreversible action".to_owned(),
+                summary: "Click Send button in Mail to send message to external recipient."
+                    .to_owned(),
+                remaining_secs: 15,
+                tone: OverlayTone::Danger,
+                confirm_label: "Confirm".to_owned(),
+                reject_label: "Reject".to_owned(),
+                max_width: 380,
+                scale,
+            };
+            let result = rasterize_review_hud(&look);
+            let tile_w = f64::from(result.raster.width) / f64::from(scale);
+            let tile_h = f64::from(result.raster.height) / f64::from(scale);
+
+            assert!(painted(&result.raster) > 0, "scale={scale}");
+            assert!(result
+                .raster
+                .pixels
+                .chunks_exact(4)
+                .all(|p| p[..3].iter().all(|c| *c <= p[3])));
+
+            let [cx, cy, cw, ch] = result.confirm_rect_logical;
+            let [rx, ry, rw, rh] = result.reject_rect_logical;
+            assert!(cw >= 88.0 && ch >= 32.0, "confirm button too small: {cw}x{ch}");
+            assert!(rw >= 88.0 && rh >= 32.0, "reject button too small: {rw}x{rh}");
+            assert!(cx >= 0.0 && cy >= 0.0 && cx + cw <= tile_w && cy + ch <= tile_h);
+            assert!(rx >= 0.0 && ry >= 0.0 && rx + rw <= tile_w && ry + rh <= tile_h);
+            assert!(
+                cx + cw + 12.0 <= rx,
+                "Confirm and Reject buttons must have >= 12 pt gap and never overlap"
+            );
+        }
+
+        // Countdown tick changes the painted pixels.
+        let tick15 = rasterize_review_hud(&ReviewHudLook {
+            title: "Confirm".to_owned(),
+            summary: "Delete file".to_owned(),
+            remaining_secs: 15,
+            tone: OverlayTone::Warning,
+            confirm_label: "Confirm".to_owned(),
+            reject_label: "Reject".to_owned(),
+            max_width: 360,
+            scale: 1.0,
+        });
+        let tick14 = rasterize_review_hud(&ReviewHudLook {
+            title: "Confirm".to_owned(),
+            summary: "Delete file".to_owned(),
+            remaining_secs: 14,
+            tone: OverlayTone::Warning,
+            confirm_label: "Confirm".to_owned(),
+            reject_label: "Reject".to_owned(),
+            max_width: 360,
+            scale: 1.0,
+        });
+        assert_ne!(tick15.raster.pixels, tick14.raster.pixels);
     }
 }

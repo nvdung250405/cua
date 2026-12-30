@@ -25,15 +25,19 @@ use cua_driver_core::agent_cursor::{
 };
 use cua_driver_core::cursor_events::{install_cursor_event_sink, CursorEvent};
 use cua_driver_core::session;
+use cua_driver_core::user_takeover::{
+    set_active_review_hud_geometry, AtomicReviewHudGeometry, HudBounds, ReviewHudGeometry,
+};
 
 use crate::annotations::{
     is_valid_rect, AnnotationSprite, HudSprite, OverlayAnnotations, ResolvedAnnotation,
     ResolvedHudText,
 };
 use crate::raster::{
-    rasterize, rasterize_annotation, rasterize_hud_text, sane_scale, session_fill, tone_rgb,
-    AnnotationLook, HudTextLook, Look, Pose, Raster, Tile,
+    rasterize, rasterize_annotation, rasterize_hud_text, rasterize_review_hud, sane_scale,
+    session_fill, tone_rgb, AnnotationLook, HudTextLook, Look, Pose, Raster, ReviewHudLook, Tile,
 };
+use crate::review_hud::{ReviewHudRequest, ReviewHudSprite, ReviewPauseHud};
 use crate::settings::{self, BadgeMode};
 use crate::state::{Activity, CursorState, Cursors};
 use crate::{CursorConfig, OverlayCommand, SessionKey};
@@ -151,6 +155,7 @@ struct Model {
     config: CursorConfig,
     cursors: Cursors,
     annotations: OverlayAnnotations,
+    review_hud: ReviewPauseHud,
     /// The time the cursors were last stepped to.
     at: Instant,
 }
@@ -255,6 +260,8 @@ pub struct OverlayHost {
     hud_banner_rect: AtomicRectSlot,
     /// Bounds of an active `ReviewPause` HUD (takes precedence over `hud_banner_rect`).
     review_hud_rect: AtomicRectSlot,
+    /// Full button-aware geometry of the active `ReviewPause` HUD (`hud` + Confirm/Reject).
+    review_hud_geometry: AtomicReviewHudGeometry,
     /// The host thread waits with no frame due.
     #[cfg(test)]
     parked: AtomicBool,
@@ -297,6 +304,7 @@ impl OverlayHost {
             frames: AtomicU64::new(0),
             hud_banner_rect: AtomicRectSlot::new(),
             review_hud_rect: AtomicRectSlot::new(),
+            review_hud_geometry: AtomicReviewHudGeometry::new(),
             #[cfg(test)]
             parked: AtomicBool::new(false),
         }
@@ -309,6 +317,7 @@ impl OverlayHost {
             *model = Some(Model {
                 cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
                 annotations: OverlayAnnotations::new(),
+                review_hud: ReviewPauseHud::new(),
                 config,
                 at: Instant::now(),
             });
@@ -351,11 +360,20 @@ impl OverlayHost {
         lock(&self.model).as_ref().is_some_and(|m| m.config.enabled)
     }
 
+    fn sync_global_review_geometry(&self, geometry: Option<ReviewHudGeometry>) {
+        if std::ptr::eq(self, &OVERLAY) {
+            set_active_review_hud_geometry(geometry);
+        }
+    }
+
     /// Report the overlay as gone. The first reason wins.
     pub fn unavailable(&self, reason: OverlayUnavailableReason) {
         self.state.mark_unavailable(reason);
         self.shown.store(false, Ordering::Release);
         self.hud_banner_rect.store(None);
+        self.review_hud_rect.store(None);
+        self.review_hud_geometry.store(None);
+        self.sync_global_review_geometry(None);
         lock(&self.windows).clear();
     }
 
@@ -412,16 +430,62 @@ impl OverlayHost {
             .ok_or(OverlayUnavailableReason::RendererStopped)
     }
 
-    /// Drop an ended session's cursor, annotations, and HUD, and nobody else's.
+    /// Drop an ended session's cursor, annotations, HUD, and `ReviewPause` card,
+    /// and nobody else's.
     pub fn remove(&self, key: &str) {
         let removed = lock(&self.model).as_mut().is_some_and(|model| {
             let cursor_removed = model.cursors.remove(key);
             let overlay_removed = model.annotations.remove_session(key);
-            cursor_removed || overlay_removed
+            let review_removed = model.review_hud.clear(Some(key));
+            cursor_removed || overlay_removed || review_removed
         });
         if removed {
             self.wake();
         }
+    }
+
+    /// Show or replace the `ReviewPause` confirmation HUD card for `session`.
+    pub fn show_review_hud(&self, session: &str, request: ReviewHudRequest) -> bool {
+        let stopped = matches!(self.state.state(), OverlayHostState::Unavailable(_));
+        if stopped || session.is_empty() || session::is_session_ended(session) {
+            return false;
+        }
+        let accepted = {
+            let mut model = lock(&self.model);
+            let Some(model) = model.as_mut().filter(|model| model.config.enabled) else {
+                return false;
+            };
+            model.review_hud.show(session, request, Instant::now())
+        };
+        if accepted {
+            self.wake();
+        }
+        accepted
+    }
+
+    /// Clear the active `ReviewPause` HUD card (for `session` when `Some`, or
+    /// unconditionally when `None`).
+    pub fn clear_review_hud(&self, session: Option<&str>) {
+        let removed = lock(&self.model)
+            .as_mut()
+            .is_some_and(|model| model.review_hud.clear(session));
+        if removed {
+            self.wake();
+        }
+    }
+
+    /// True when a non-expired `ReviewPause` HUD card is active.
+    pub fn has_active_review_hud(&self) -> bool {
+        let now = Instant::now();
+        lock(&self.model)
+            .as_ref()
+            .is_some_and(|model| model.review_hud.is_active(now))
+    }
+
+    /// Lock-free desktop geometry (`hud`, `confirm_button`, `reject_button`) of
+    /// the active `ReviewPause` HUD card.
+    pub fn active_review_hud_geometry(&self) -> Option<ReviewHudGeometry> {
+        self.review_hud_geometry.load()
     }
 
     /// Replace `session`'s active visual annotations. Returns whether the
@@ -491,8 +555,10 @@ impl OverlayHost {
     ///
     /// Safe to call directly from low-level OS input hooks (`WP-1.3`).
     pub fn active_hud_rect(&self) -> Option<[f64; 4]> {
-        self.review_hud_rect
+        self.review_hud_geometry
             .load()
+            .map(|g| [g.hud.x, g.hud.y, g.hud.width, g.hud.height])
+            .or_else(|| self.review_hud_rect.load())
             .or_else(|| self.hud_banner_rect.load())
     }
 
@@ -656,6 +722,17 @@ struct HudCached {
     serial: u64,
 }
 
+/// The `ReviewPause` HUD's last raster, reused while its look (including the
+/// whole-second countdown) stays unchanged.
+struct ReviewHudCached {
+    look: ReviewHudLook,
+    raster: Raster,
+    confirm_rect_logical: [f64; 4],
+    reject_rect_logical: [f64; 4],
+    pixels: Arc<Vec<u8>>,
+    serial: u64,
+}
+
 /// What to draw for one session, copied out of the model.
 struct Sprite {
     session: SessionKey,
@@ -675,6 +752,8 @@ struct HostThread {
     cache: HashMap<SessionKey, Cached>,
     ann_cache: HashMap<SessionKey, AnnotationCached>,
     hud_cache: HashMap<SessionKey, HudCached>,
+    review_cache: Option<ReviewHudCached>,
+    review_hud_active: bool,
     serial: u64,
     shown: Vec<Tile>,
     concealed: bool,
@@ -695,6 +774,8 @@ impl HostThread {
             cache: HashMap::new(),
             ann_cache: HashMap::new(),
             hud_cache: HashMap::new(),
+            review_cache: None,
+            review_hud_active: false,
             serial: 0,
             shown: Vec::new(),
             concealed: false,
@@ -747,6 +828,12 @@ impl HostThread {
             Control::Conceal(reply) => {
                 self.concealed = true;
                 self.host.hud_banner_rect.store(None);
+                self.host.review_hud_geometry.store(None);
+                if self.review_hud_active {
+                    self.host.review_hud_rect.store(None);
+                    self.review_hud_active = false;
+                }
+                self.host.sync_global_review_geometry(None);
                 let shown = self.shown.clone();
                 let hidden = self.present(Vec::new());
                 let _ = reply.send(match hidden {
@@ -786,25 +873,39 @@ impl HostThread {
         {
             return Ok(Some(due - started));
         }
-        let (activity, next_fade, next_expiry, sprites, ann_sprites, hud_sprites) = {
+        let (
+            activity,
+            next_fade,
+            next_expiry,
+            next_review_tick,
+            sprites,
+            ann_sprites,
+            hud_sprites,
+            review_sprite,
+        ) = {
             let mut model = lock(&self.host.model);
             let Some(model) = model.as_mut() else {
                 return Ok(None);
             };
             let activity = model.step();
             let _pruned = model.annotations.prune_expired(started);
+            let _review_pruned = model.review_hud.prune_expired(started);
             let next_fade = model.cursors.next_fade();
             let next_expiry = model.annotations.next_expiry(started);
+            let next_review_tick = model.review_hud.next_tick(started);
             let sprites = sprites(&model.cursors);
             let ann_sprites = model.annotations.visible_annotations(started);
             let hud_sprites = model.annotations.visible_huds(started);
+            let review_sprite = model.review_hud.visible(started);
             (
                 activity,
                 next_fade,
                 next_expiry,
+                next_review_tick,
                 sprites,
                 ann_sprites,
                 hud_sprites,
+                review_sprite,
             )
         };
         if std::mem::take(&mut self.commanded) {
@@ -814,15 +915,35 @@ impl HostThread {
                 self.displays.clear();
             }
         }
-        let has_content = !sprites.is_empty() || !ann_sprites.is_empty() || !hud_sprites.is_empty();
-        let (tiles, hud_rect) = if !has_content {
+        let has_content = !sprites.is_empty()
+            || !ann_sprites.is_empty()
+            || !hud_sprites.is_empty()
+            || review_sprite.is_some();
+        let (tiles, hud_rect, review_geometry) = if !has_content {
             self.ann_cache.clear();
             self.hud_cache.clear();
-            (Vec::new(), None)
+            self.review_cache = None;
+            (Vec::new(), None, None)
         } else {
-            self.build_tiles(sprites, ann_sprites, hud_sprites)?
+            self.build_tiles(sprites, ann_sprites, hud_sprites, review_sprite)?
         };
         self.host.hud_banner_rect.store(hud_rect);
+        if let Some(geometry) = review_geometry {
+            self.host.review_hud_geometry.store(Some(geometry));
+            self.host.review_hud_rect.store(Some([
+                geometry.hud.x,
+                geometry.hud.y,
+                geometry.hud.width,
+                geometry.hud.height,
+            ]));
+            self.host.sync_global_review_geometry(Some(geometry));
+            self.review_hud_active = true;
+        } else if self.review_hud_active {
+            self.host.review_hud_geometry.store(None);
+            self.host.review_hud_rect.store(None);
+            self.host.sync_global_review_geometry(None);
+            self.review_hud_active = false;
+        }
         let showing = !tiles.is_empty();
         self.present(tiles)?;
         self.painted = Some(started);
@@ -830,14 +951,11 @@ impl HostThread {
         if activity == Activity::Animating {
             return Ok(Some(FRAME.saturating_sub(started.elapsed())));
         }
+        let elapsed = started.elapsed();
         let fade = next_fade.map(Duration::from_secs_f64);
-        let expiry = next_expiry.map(|d| d.saturating_sub(started.elapsed()));
-        let next_deadline = match (fade, expiry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let expiry = next_expiry.map(|d| d.saturating_sub(elapsed));
+        let review_tick = next_review_tick.map(|d| d.saturating_sub(elapsed));
+        let next_deadline = [fade, expiry, review_tick].into_iter().flatten().min();
         if showing && self.restacks > 0 {
             self.restacks -= 1;
             return Ok(Some(
@@ -892,9 +1010,16 @@ impl HostThread {
         sprites: Vec<Sprite>,
         ann_sprites: Vec<AnnotationSprite>,
         hud_sprites: Vec<HudSprite>,
-    ) -> Result<(Vec<Tile>, Option<[f64; 4]>), OverlayUnavailableReason> {
+        review_sprite: Option<ReviewHudSprite>,
+    ) -> Result<(Vec<Tile>, Option<[f64; 4]>, Option<ReviewHudGeometry>), OverlayUnavailableReason>
+    {
         self.sync_displays_if_needed()?;
-        let mut tiles = Vec::with_capacity(sprites.len() + ann_sprites.len() + hud_sprites.len());
+        let mut tiles = Vec::with_capacity(
+            sprites.len()
+                + ann_sprites.len()
+                + hud_sprites.len()
+                + usize::from(review_sprite.is_some()),
+        );
 
         if !sprites.is_empty() {
             let mut cache = std::mem::take(&mut self.cache);
@@ -935,7 +1060,134 @@ impl HostThread {
             }
         }
 
-        Ok((tiles, active_hud_rect))
+        let mut review_geometry = None;
+        match review_sprite {
+            None => self.review_cache = None,
+            Some(sprite) => {
+                let cached = self.review_cache.take();
+                if let Some((tile, cached, geometry)) = self.review_hud_tile(sprite, cached) {
+                    self.review_cache = Some(cached);
+                    review_geometry = Some(geometry);
+                    // Push last so the ReviewPause confirmation HUD stacks above
+                    // cursors, annotations, and passive HUD banners.
+                    tiles.push(tile);
+                }
+            }
+        }
+
+        Ok((tiles, active_hud_rect, review_geometry))
+    }
+
+    fn review_hud_tile(
+        &mut self,
+        sprite: ReviewHudSprite,
+        cached: Option<ReviewHudCached>,
+    ) -> Option<(Tile, ReviewHudCached, ReviewHudGeometry)> {
+        let display = match sprite.target_rect {
+            Some([tx, ty, tw, th]) => {
+                let center = (tx + tw / 2.0, ty + th / 2.0);
+                *self
+                    .displays
+                    .iter()
+                    .min_by(|a, b| a.distance(center).total_cmp(&b.distance(center)))?
+            }
+            None => *self.displays.first()?,
+        };
+        let art_scale = sane_scale(display.scale) as f32;
+        let ppu = sane_scale(display.pixels_per_unit);
+        let logical_to_desktop = f64::from(art_scale) / ppu;
+        let max_width = (((display.width * 0.5).clamp(320.0, 440.0) * ppu) / f64::from(art_scale))
+            .round()
+            .clamp(280.0, 640.0) as u32;
+        let look = ReviewHudLook {
+            title: sprite.title.clone(),
+            summary: sprite.summary.clone(),
+            remaining_secs: sprite.remaining_secs,
+            tone: sprite.tone,
+            confirm_label: sprite.confirm_label.clone(),
+            reject_label: sprite.reject_label.clone(),
+            max_width,
+            scale: art_scale,
+        };
+        let cached = match cached.filter(|cached| cached.look == look) {
+            Some(cached) => cached,
+            None => {
+                let mut rendered = rasterize_review_hud(&look);
+                self.serial += 1;
+                ReviewHudCached {
+                    pixels: Arc::new(std::mem::take(&mut rendered.raster.pixels)),
+                    look,
+                    raster: rendered.raster,
+                    confirm_rect_logical: rendered.confirm_rect_logical,
+                    reject_rect_logical: rendered.reject_rect_logical,
+                    serial: self.serial,
+                }
+            }
+        };
+
+        let tile_w = f64::from(cached.raster.width) / ppu;
+        let tile_h = f64::from(cached.raster.height) / ppu;
+        let margin = 16.0 * logical_to_desktop;
+        let gap = 12.0 * logical_to_desktop;
+
+        let (raw_x, raw_y) = if let Some([tx, ty, tw, th]) = sprite.target_rect {
+            let centered_x = tx + (tw - tile_w) / 2.0;
+            let above_y = ty - tile_h - gap;
+            let target_y = if above_y >= display.y + margin {
+                above_y
+            } else {
+                ty + th + gap
+            };
+            (centered_x, target_y)
+        } else {
+            (
+                display.x + (display.width - tile_w) / 2.0,
+                display.y + margin,
+            )
+        };
+
+        let x = (clamp_axis(raw_x, display.x, display.width, tile_w, margin) * ppu).round() / ppu;
+        let y = (clamp_axis(raw_y, display.y, display.height, tile_h, margin) * ppu).round() / ppu;
+        let center = (x + tile_w / 2.0, y + tile_h / 2.0);
+
+        let map_button = |[bx, by, bw, bh]: [f64; 4]| HudBounds {
+            x: x + bx * logical_to_desktop,
+            y: y + by * logical_to_desktop,
+            width: bw * logical_to_desktop,
+            height: bh * logical_to_desktop,
+        };
+        let geometry = ReviewHudGeometry {
+            hud: HudBounds {
+                x,
+                y,
+                width: tile_w,
+                height: tile_h,
+            },
+            confirm_button: map_button(cached.confirm_rect_logical),
+            reject_button: map_button(cached.reject_rect_logical),
+        };
+
+        let tile = Tile {
+            x,
+            y,
+            width: cached.raster.width,
+            height: cached.raster.height,
+            scale: ppu,
+            pixels: cached.pixels.clone(),
+            serial: cached.serial,
+            session: sprite.tile_key,
+            pin: None,
+            pose: Pose {
+                at: center,
+                target: center,
+                fill: tone_rgb(sprite.tone),
+                label: Some(sprite.title),
+                clicks: 0,
+                acted: 0,
+            },
+        };
+        let on_screen = self.displays.iter().any(|display| display.shows(&tile));
+        on_screen.then_some((tile, cached, geometry))
     }
 
     fn annotation_tile(
@@ -1253,6 +1505,7 @@ mod tests {
         *lock(&host.model) = Some(Model {
             cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
             annotations: OverlayAnnotations::new(),
+            review_hud: ReviewPauseHud::new(),
             config,
             at: Instant::now(),
         });
@@ -1792,5 +2045,104 @@ mod tests {
         assert!(eventually(|| host.excluded_window_ids().is_empty()));
         assert_eq!(host.active_hud_rect(), None);
         assert_eq!(host.annotation_counts("ff4"), (0, false));
+    }
+
+    #[test]
+    fn review_hud_presents_publishes_geometry_conceals_excludes_and_parks_on_expiry() {
+        use crate::review_hud::review_hud_tile_key;
+        use cua_driver_contract::OverlayTone;
+        use cua_driver_core::user_takeover::ReviewHudHit;
+
+        let (host, screen) = running(CursorConfig::default());
+        let long_req = ReviewHudRequest {
+            review_id: "rev-host-1".to_owned(),
+            title: "Confirm Send".to_owned(),
+            summary: "Send email to finance@example.com".to_owned(),
+            tone: OverlayTone::Danger,
+            target_rect: Some([360.0, 260.0, 120.0, 40.0]),
+            confirm_label: None,
+            reject_label: None,
+            ttl: Duration::from_secs(15),
+        };
+
+        assert!(host.show_review_hud("s-review", long_req.clone()));
+        assert!(host.has_active_review_hud());
+        let key = review_hud_tile_key("s-review");
+        assert!(eventually(|| {
+            sessions(&screen.last()) == [key.as_str()]
+                && host.active_review_hud_geometry().is_some()
+        }));
+
+        let tiles = screen.last();
+        assert_eq!(sessions(&tiles), [key.as_str()]);
+        let first_serial = tiles[0].serial;
+        assert!(host.may_show_pixels());
+        assert_eq!(host.excluded_window_ids(), [7, 8]);
+
+        let geom = host
+            .active_review_hud_geometry()
+            .expect("review geometry published");
+        assert!(geom.is_valid());
+        assert_eq!(
+            host.active_hud_rect(),
+            Some([geom.hud.x, geom.hud.y, geom.hud.width, geom.hud.height])
+        );
+        let confirm_cx = geom.confirm_button.x + geom.confirm_button.width / 2.0;
+        let confirm_cy = geom.confirm_button.y + geom.confirm_button.height / 2.0;
+        let reject_cx = geom.reject_button.x + geom.reject_button.width / 2.0;
+        let reject_cy = geom.reject_button.y + geom.reject_button.height / 2.0;
+        assert_eq!(geom.hit_test(confirm_cx, confirm_cy), ReviewHudHit::ConfirmButton);
+        assert_eq!(geom.hit_test(reject_cx, reject_cy), ReviewHudHit::RejectButton);
+
+        // Re-submitting identical review within the same countdown second preserves Tile.serial.
+        assert!(host.show_review_hud("s-review", long_req));
+        let next_tiles = screen.settled();
+        assert_eq!(sessions(&next_tiles), [key.as_str()]);
+        assert_eq!(next_tiles[0].serial, first_serial);
+
+        // Conceal hides the review tile and clears active geometry; dropping restores both (FF-4).
+        let concealed = host.conceal(Duration::from_secs(2)).unwrap();
+        assert_eq!(sessions(&concealed.tiles), [key.as_str()]);
+        assert!(screen.last().is_empty());
+        assert!(!host.may_show_pixels());
+        assert_eq!(host.active_review_hud_geometry(), None);
+        drop(concealed);
+        assert!(eventually(|| {
+            sessions(&screen.last()) == [key.as_str()]
+                && host.active_review_hud_geometry().is_some()
+        }));
+
+        // Replacing with a short TTL clears tile + atomic geometry and parks HostThread cleanly.
+        assert!(host.show_review_hud(
+            "s-review",
+            ReviewHudRequest {
+                review_id: "rev-short".to_owned(),
+                title: "Short review".to_owned(),
+                summary: "Expires quickly".to_owned(),
+                tone: OverlayTone::Warning,
+                target_rect: None,
+                confirm_label: Some("Allow".to_owned()),
+                reject_label: Some("Deny".to_owned()),
+                ttl: Duration::from_millis(220),
+            },
+        ));
+        assert!(eventually(|| {
+            screen.last().is_empty()
+                && !host.may_show_pixels()
+                && !host.has_active_review_hud()
+                && host.active_review_hud_geometry().is_none()
+                && host.active_hud_rect().is_none()
+        }));
+        assert!(
+            eventually(|| host.parked.load(Ordering::Acquire)),
+            "host thread must park once ReviewPause HUD expires"
+        );
+        let settled_frames = screen.frames();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            screen.frames(),
+            settled_frames,
+            "parked host thread paints zero extra frames after review HUD expiry"
+        );
     }
 }

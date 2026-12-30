@@ -22,8 +22,8 @@ use std::time::Duration;
 use core_graphics::event::EventField;
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::user_takeover::{
-    monotonic_now_us, HumanInputEvent, KillSwitchChord, KillSwitchMatcher, ModifierMask,
-    TakeoverHookCapability,
+    active_review_hud_geometry, monotonic_now_us, HumanInputEvent, KillSwitchChord,
+    KillSwitchMatcher, ModifierMask, ReviewHudGeometry, TakeoverHookCapability,
 };
 
 pub use crate::input::source::AGENT_EVENT_SOURCE_USER_DATA;
@@ -33,12 +33,15 @@ const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 
 const EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const EVENT_LEFT_MOUSE_UP: u32 = 2;
 const EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+const EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const EVENT_MOUSE_MOVED: u32 = 5;
 const EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const EVENT_KEY_DOWN: u32 = 10;
 const EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+const EVENT_OTHER_MOUSE_UP: u32 = 26;
 const EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
@@ -87,6 +90,17 @@ extern "C" {
 /// Pure filter deciding whether a `CGEvent` originated from Cua Driver.
 pub const fn is_agent_cgevent(user_data: i64) -> bool {
     user_data == AGENT_EVENT_SOURCE_USER_DATA
+}
+
+/// Pure hit test deciding whether a pointer click at `(x, y)` landed inside
+/// the active `ReviewPause` HUD and must be swallowed instead of passing
+/// through to the underlying desktop application.
+pub fn should_swallow_review_click(
+    x: f64,
+    y: f64,
+    geometry: Option<ReviewHudGeometry>,
+) -> bool {
+    geometry.is_some_and(|g| g.is_valid() && g.hud.contains(x, y))
 }
 
 /// Convert raw `CGEventFlags` bitmask into a platform-neutral [`ModifierMask`].
@@ -173,6 +187,9 @@ struct TapContext {
     matcher: KillSwitchMatcher,
     tx: SyncSender<HumanInputEvent>,
     port: AtomicPtr<c_void>,
+    swallowed_review_left_down: AtomicBool,
+    swallowed_review_right_down: AtomicBool,
+    swallowed_review_other_down: AtomicBool,
 }
 
 extern "C" fn on_hid_event(
@@ -224,6 +241,29 @@ extern "C" fn on_hid_event(
                 y: loc.y,
                 monotonic_us: monotonic_now_us(),
             });
+            if should_swallow_review_click(loc.x, loc.y, active_review_hud_geometry()) {
+                let flag = match event_type {
+                    EVENT_LEFT_MOUSE_DOWN => &ctx.swallowed_review_left_down,
+                    EVENT_RIGHT_MOUSE_DOWN => &ctx.swallowed_review_right_down,
+                    _ => &ctx.swallowed_review_other_down,
+                };
+                flag.store(true, Ordering::Release);
+                // Swallow the click so it never reaches the app beneath the
+                // click-through `ReviewPause` HUD.
+                return std::ptr::null_mut();
+            }
+        }
+        EVENT_LEFT_MOUSE_UP | EVENT_RIGHT_MOUSE_UP | EVENT_OTHER_MOUSE_UP => {
+            let flag = match event_type {
+                EVENT_LEFT_MOUSE_UP => &ctx.swallowed_review_left_down,
+                EVENT_RIGHT_MOUSE_UP => &ctx.swallowed_review_right_down,
+                _ => &ctx.swallowed_review_other_down,
+            };
+            if flag.swap(false, Ordering::AcqRel) {
+                // Swallow the matching mouse-up so the underlying app never
+                // receives an orphan release event.
+                return std::ptr::null_mut();
+            }
         }
         EVENT_KEY_DOWN => {
             let keycode =
@@ -341,14 +381,20 @@ pub fn start_takeover_hook(
                 matcher: KillSwitchMatcher::new(kill_switch),
                 tx,
                 port: AtomicPtr::new(std::ptr::null_mut()),
+                swallowed_review_left_down: AtomicBool::new(false),
+                swallowed_review_right_down: AtomicBool::new(false),
+                swallowed_review_other_down: AtomicBool::new(false),
             }));
             let mask: u64 = (1u64 << EVENT_LEFT_MOUSE_DOWN)
+                | (1u64 << EVENT_LEFT_MOUSE_UP)
                 | (1u64 << EVENT_RIGHT_MOUSE_DOWN)
+                | (1u64 << EVENT_RIGHT_MOUSE_UP)
                 | (1u64 << EVENT_MOUSE_MOVED)
                 | (1u64 << EVENT_LEFT_MOUSE_DRAGGED)
                 | (1u64 << EVENT_RIGHT_MOUSE_DRAGGED)
                 | (1u64 << EVENT_KEY_DOWN)
                 | (1u64 << EVENT_OTHER_MOUSE_DOWN)
+                | (1u64 << EVENT_OTHER_MOUSE_UP)
                 | (1u64 << EVENT_OTHER_MOUSE_DRAGGED);
 
             let port = CGEventTapCreate(
@@ -443,5 +489,46 @@ mod tests {
             cg_flags_to_modifiers(FLAG_MASK_CONTROL),
             keycode_to_key_name(0x07).unwrap()
         ));
+    }
+
+    #[test]
+    fn should_swallow_review_click_matches_only_valid_hud_bounds() {
+        use cua_driver_core::user_takeover::HudBounds;
+
+        let geom = ReviewHudGeometry {
+            hud: HudBounds {
+                x: 400.0,
+                y: 200.0,
+                width: 320.0,
+                height: 140.0,
+            },
+            confirm_button: HudBounds {
+                x: 420.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+            reject_button: HudBounds {
+                x: 540.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+        };
+        assert!(should_swallow_review_click(450.0, 305.0, Some(geom)));
+        assert!(should_swallow_review_click(410.0, 220.0, Some(geom)));
+        assert!(!should_swallow_review_click(100.0, 100.0, Some(geom)));
+        assert!(!should_swallow_review_click(450.0, 305.0, None));
+
+        let invalid = ReviewHudGeometry {
+            reject_button: HudBounds {
+                x: 900.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+            ..geom
+        };
+        assert!(!should_swallow_review_click(450.0, 305.0, Some(invalid)));
     }
 }

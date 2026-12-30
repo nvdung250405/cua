@@ -13,13 +13,14 @@
 //! application.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cua_driver_core::user_takeover::{
-    monotonic_now_us, HumanInputEvent, KillSwitchChord, KillSwitchMatcher, ModifierMask,
-    TakeoverHookCapability,
+    active_review_hud_geometry, monotonic_now_us, HumanInputEvent, KillSwitchChord,
+    KillSwitchMatcher, ModifierMask, ReviewHudGeometry, TakeoverHookCapability,
 };
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -30,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT,
     MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 pub use super::AGENT_INPUT_EXTRA_INFO;
@@ -48,6 +50,17 @@ pub const fn is_agent_mouse_event(extra_info: usize, flags: u32) -> bool {
 /// from Cua Driver's tagged `SendInput`.
 pub const fn is_agent_key_event(extra_info: usize) -> bool {
     extra_info == AGENT_INPUT_EXTRA_INFO
+}
+
+/// Pure hit test deciding whether a pointer click at `(x, y)` landed inside
+/// the active `ReviewPause` HUD and must be swallowed instead of passing
+/// through to the underlying desktop application.
+pub fn should_swallow_review_click(
+    x: f64,
+    y: f64,
+    geometry: Option<ReviewHudGeometry>,
+) -> bool {
+    geometry.is_some_and(|g| g.is_valid() && g.hud.contains(x, y))
 }
 
 /// Map a Windows virtual-key code (`KBDLLHOOKSTRUCT.vkCode`) to its canonical
@@ -116,6 +129,10 @@ pub const fn vk_to_key_name(vk: u32) -> Option<&'static str> {
 struct HookDispatch {
     matcher: KillSwitchMatcher,
     tx: SyncSender<HumanInputEvent>,
+    swallowed_review_left_down: AtomicBool,
+    swallowed_review_right_down: AtomicBool,
+    swallowed_review_middle_down: AtomicBool,
+    swallowed_review_x_down: AtomicBool,
 }
 
 // Win32 invokes low-level hook procedures synchronously on the thread that
@@ -149,24 +166,51 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         if !dispatch_ptr.is_null() {
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             if !is_agent_mouse_event(info.dwExtraInfo, info.flags) {
+                let dispatch = &*dispatch_ptr;
                 let msg = wparam.0 as u32;
-                let event = match msg {
-                    WM_MOUSEMOVE => Some(HumanInputEvent::PointerMove {
-                        x: f64::from(info.pt.x),
-                        y: f64::from(info.pt.y),
-                        monotonic_us: monotonic_now_us(),
-                    }),
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-                        Some(HumanInputEvent::PointerButton {
+                match msg {
+                    WM_MOUSEMOVE => {
+                        let _ = dispatch.tx.try_send(HumanInputEvent::PointerMove {
                             x: f64::from(info.pt.x),
                             y: f64::from(info.pt.y),
                             monotonic_us: monotonic_now_us(),
-                        })
+                        });
                     }
-                    _ => None,
-                };
-                if let Some(event) = event {
-                    let _ = (*dispatch_ptr).tx.try_send(event);
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                        let x = f64::from(info.pt.x);
+                        let y = f64::from(info.pt.y);
+                        let _ = dispatch.tx.try_send(HumanInputEvent::PointerButton {
+                            x,
+                            y,
+                            monotonic_us: monotonic_now_us(),
+                        });
+                        if should_swallow_review_click(x, y, active_review_hud_geometry()) {
+                            let flag = match msg {
+                                WM_LBUTTONDOWN => &dispatch.swallowed_review_left_down,
+                                WM_RBUTTONDOWN => &dispatch.swallowed_review_right_down,
+                                WM_MBUTTONDOWN => &dispatch.swallowed_review_middle_down,
+                                _ => &dispatch.swallowed_review_x_down,
+                            };
+                            flag.store(true, Ordering::Release);
+                            // Swallow the click so it does not leak through the
+                            // click-through overlay into the underlying app.
+                            return LRESULT(1);
+                        }
+                    }
+                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                        let flag = match msg {
+                            WM_LBUTTONUP => &dispatch.swallowed_review_left_down,
+                            WM_RBUTTONUP => &dispatch.swallowed_review_right_down,
+                            WM_MBUTTONUP => &dispatch.swallowed_review_middle_down,
+                            _ => &dispatch.swallowed_review_x_down,
+                        };
+                        if flag.swap(false, Ordering::AcqRel) {
+                            // Swallow the matching button-up so the underlying
+                            // window never receives an orphan release event.
+                            return LRESULT(1);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -240,6 +284,10 @@ pub fn start_takeover_hook(
             let dispatch = Box::into_raw(Box::new(HookDispatch {
                 matcher: KillSwitchMatcher::new(kill_switch),
                 tx,
+                swallowed_review_left_down: AtomicBool::new(false),
+                swallowed_review_right_down: AtomicBool::new(false),
+                swallowed_review_middle_down: AtomicBool::new(false),
+                swallowed_review_x_down: AtomicBool::new(false),
             }));
             HOOK_DISPATCH.with(|slot| slot.set(dispatch));
 
@@ -348,5 +396,46 @@ mod tests {
         assert_eq!(vk_to_key_name(0x30), Some("0"));
         assert_eq!(vk_to_key_name(0x70), Some("f1"));
         assert_eq!(vk_to_key_name(0xFF), None);
+    }
+
+    #[test]
+    fn should_swallow_review_click_matches_only_valid_hud_bounds() {
+        use cua_driver_core::user_takeover::HudBounds;
+
+        let geom = ReviewHudGeometry {
+            hud: HudBounds {
+                x: 400.0,
+                y: 200.0,
+                width: 320.0,
+                height: 140.0,
+            },
+            confirm_button: HudBounds {
+                x: 420.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+            reject_button: HudBounds {
+                x: 540.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+        };
+        assert!(should_swallow_review_click(450.0, 305.0, Some(geom)));
+        assert!(should_swallow_review_click(410.0, 220.0, Some(geom)));
+        assert!(!should_swallow_review_click(100.0, 100.0, Some(geom)));
+        assert!(!should_swallow_review_click(450.0, 305.0, None));
+
+        let invalid = ReviewHudGeometry {
+            reject_button: HudBounds {
+                x: 900.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+            ..geom
+        };
+        assert!(!should_swallow_review_click(450.0, 305.0, Some(invalid)));
     }
 }

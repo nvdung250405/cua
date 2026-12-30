@@ -11,7 +11,8 @@
 //! accidental `user_takeover`.
 
 use std::ops::{BitOr, BitOrAssign};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use cua_driver_contract::{
@@ -70,6 +71,210 @@ impl HudBounds {
             && y >= self.y
             && y <= self.y + self.height
     }
+
+    /// True when coordinates and dimensions are finite with positive area.
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+
+    /// True when `inner` lies entirely inside `self` (within floating-point
+    /// rounding epsilon).
+    pub fn contains_bounds(&self, inner: &Self) -> bool {
+        const EPS: f64 = 1e-6;
+        self.is_valid()
+            && inner.is_valid()
+            && inner.x >= self.x - EPS
+            && inner.y >= self.y - EPS
+            && inner.x + inner.width <= self.x + self.width + EPS
+            && inner.y + inner.height <= self.y + self.height + EPS
+    }
+}
+
+/// Complete desktop geometry of an active `ReviewPause` confirmation HUD,
+/// separating its outer frame from its Confirm and Reject buttons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReviewHudGeometry {
+    pub hud: HudBounds,
+    pub confirm_button: HudBounds,
+    pub reject_button: HudBounds,
+}
+
+/// Hit-test classification for a desktop pointer event against a
+/// [`ReviewHudGeometry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewHudHit {
+    ConfirmButton,
+    RejectButton,
+    HudBody,
+    Outside,
+}
+
+impl ReviewHudGeometry {
+    /// True when all three rectangles are finite with positive area and both
+    /// buttons sit inside `hud`.
+    pub fn is_valid(&self) -> bool {
+        self.hud.is_valid()
+            && self.confirm_button.is_valid()
+            && self.reject_button.is_valid()
+            && self.hud.contains_bounds(&self.confirm_button)
+            && self.hud.contains_bounds(&self.reject_button)
+    }
+
+    /// Classify desktop coordinates `(x, y)` into Confirm button, Reject
+    /// button, inert HUD body, or outside the HUD.
+    pub fn hit_test(&self, x: f64, y: f64) -> ReviewHudHit {
+        if !x.is_finite() || !y.is_finite() || !self.is_valid() {
+            return ReviewHudHit::Outside;
+        }
+        if self.confirm_button.contains(x, y) {
+            ReviewHudHit::ConfirmButton
+        } else if self.reject_button.contains(x, y) {
+            ReviewHudHit::RejectButton
+        } else if self.hud.contains(x, y) {
+            ReviewHudHit::HudBody
+        } else {
+            ReviewHudHit::Outside
+        }
+    }
+}
+
+/// Lock-free reader / serialized writer seqlock storing an optional
+/// [`ReviewHudGeometry`].
+///
+/// Readers (`load`) execute pure atomic loads with at most 8 spin retries and
+/// never acquire any mutex, making them safe inside `< 50 us` OS input hooks.
+pub struct AtomicReviewHudGeometry {
+    /// Even = consistent snapshot, odd = write in progress.
+    seq: AtomicU64,
+    active: AtomicBool,
+    bits: [AtomicU64; 12],
+    writer: Mutex<()>,
+}
+
+impl AtomicReviewHudGeometry {
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            bits: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            writer: Mutex::new(()),
+        }
+    }
+
+    /// Publish a validated geometry snapshot or clear the slot (`None` or
+    /// invalid geometry clears `active`).
+    pub fn store(&self, geometry: Option<ReviewHudGeometry>) {
+        let _guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let valid = geometry.filter(ReviewHudGeometry::is_valid);
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        if let Some(g) = valid {
+            let values = [
+                g.hud.x,
+                g.hud.y,
+                g.hud.width,
+                g.hud.height,
+                g.confirm_button.x,
+                g.confirm_button.y,
+                g.confirm_button.width,
+                g.confirm_button.height,
+                g.reject_button.x,
+                g.reject_button.y,
+                g.reject_button.width,
+                g.reject_button.height,
+            ];
+            for (slot, value) in self.bits.iter().zip(values) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
+            self.active.store(true, Ordering::Relaxed);
+        } else {
+            self.active.store(false, Ordering::Relaxed);
+        }
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Lock-free snapshot read safe from low-level OS hook callbacks.
+    pub fn load(&self) -> Option<ReviewHudGeometry> {
+        for _ in 0..8 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let active = self.active.load(Ordering::Relaxed);
+            let snapshot = if active {
+                let mut v = [0.0f64; 12];
+                for (dst, slot) in v.iter_mut().zip(&self.bits) {
+                    *dst = f64::from_bits(slot.load(Ordering::Relaxed));
+                }
+                Some(ReviewHudGeometry {
+                    hud: HudBounds {
+                        x: v[0],
+                        y: v[1],
+                        width: v[2],
+                        height: v[3],
+                    },
+                    confirm_button: HudBounds {
+                        x: v[4],
+                        y: v[5],
+                        width: v[6],
+                        height: v[7],
+                    },
+                    reject_button: HudBounds {
+                        x: v[8],
+                        y: v[9],
+                        width: v[10],
+                        height: v[11],
+                    },
+                })
+            } else {
+                None
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return snapshot.filter(ReviewHudGeometry::is_valid);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+impl Default for AtomicReviewHudGeometry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static ACTIVE_REVIEW_HUD_GEOMETRY: AtomicReviewHudGeometry = AtomicReviewHudGeometry::new();
+
+/// Publish or clear the process-wide `ReviewPause` HUD geometry read lock-free
+/// by platform low-level input hooks (`WH_MOUSE_LL`, `CGEventTap`).
+pub fn set_active_review_hud_geometry(geometry: Option<ReviewHudGeometry>) {
+    ACTIVE_REVIEW_HUD_GEOMETRY.store(geometry);
+}
+
+/// Lock-free read of the currently displayed `ReviewPause` HUD geometry.
+pub fn active_review_hud_geometry() -> Option<ReviewHudGeometry> {
+    ACTIVE_REVIEW_HUD_GEOMETRY.load()
 }
 
 /// A real (non-agent) human input event emitted by a platform takeover hook.
@@ -156,6 +361,26 @@ pub enum ArbitrationDecision {
     ExemptHudInteraction,
     /// Agent must immediately pause its action queue and notify the model.
     Yield(TakeoverYield),
+}
+
+/// Result of feeding one [`HumanInputEvent`] to
+/// [`TakeoverArbiter::evaluate_review_input`] while a `ReviewPause` HUD is
+/// awaiting human confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewInputOutcome {
+    /// User clicked the Confirm button inside the `ReviewPause` HUD.
+    ConfirmClick,
+    /// User clicked the Reject button inside the `ReviewPause` HUD.
+    RejectClick,
+    /// User moved the pointer or clicked inert HUD chrome (0% `user_takeover`).
+    ExemptHudInteraction,
+    /// Pointer motion outside the HUD has not exceeded `mouse_threshold_px` yet,
+    /// or the arbiter is already paused.
+    Ignore,
+    /// User interacted outside the HUD, typed a key, or pressed the Global
+    /// Kill-Switch; session transitions to `PausedByUser` and the pending
+    /// action fails closed as rejected.
+    ExternalTakeover(TakeoverYield),
 }
 
 /// Compact bitmask of keyboard modifiers for allocation-free hook matching.
@@ -467,6 +692,24 @@ impl TakeoverArbiter {
         self.pointer_anchor = None;
     }
 
+    fn pause_and_yield_record(
+        &mut self,
+        reason: TakeoverReason,
+        trigger: TakeoverTrigger,
+        event_monotonic_us: u64,
+        now_monotonic_us: u64,
+    ) -> TakeoverYield {
+        self.phase = ArbiterPhase::PausedByUser;
+        self.pointer_anchor = None;
+        TakeoverYield {
+            reason,
+            trigger,
+            session_state: SessionArbitrationState::PausedByUser,
+            event_monotonic_us,
+            takeover_latency_us: now_monotonic_us.saturating_sub(event_monotonic_us),
+        }
+    }
+
     fn pause_and_yield(
         &mut self,
         reason: TakeoverReason,
@@ -474,15 +717,95 @@ impl TakeoverArbiter {
         event_monotonic_us: u64,
         now_monotonic_us: u64,
     ) -> ArbitrationDecision {
-        self.phase = ArbiterPhase::PausedByUser;
-        self.pointer_anchor = None;
-        ArbitrationDecision::Yield(TakeoverYield {
+        ArbitrationDecision::Yield(self.pause_and_yield_record(
             reason,
             trigger,
-            session_state: SessionArbitrationState::PausedByUser,
             event_monotonic_us,
-            takeover_latency_us: now_monotonic_us.saturating_sub(event_monotonic_us),
-        })
+            now_monotonic_us,
+        ))
+    }
+
+    /// Evaluate one [`HumanInputEvent`] during a `ReviewPause` confirmation
+    /// gate using full button-aware [`ReviewHudGeometry`] (FF-5).
+    pub fn evaluate_review_input(
+        &mut self,
+        event: HumanInputEvent,
+        geometry: Option<ReviewHudGeometry>,
+        now_monotonic_us: u64,
+    ) -> ReviewInputOutcome {
+        let geometry = geometry.filter(ReviewHudGeometry::is_valid);
+        if matches!(self.phase, ArbiterPhase::ReviewPause { .. }) {
+            self.update_review_hud_bounds(geometry.map(|g| g.hud));
+        }
+        if matches!(self.phase, ArbiterPhase::PausedByUser) {
+            return ReviewInputOutcome::Ignore;
+        }
+
+        match event {
+            HumanInputEvent::KillSwitch { monotonic_us } => {
+                ReviewInputOutcome::ExternalTakeover(self.pause_and_yield_record(
+                    TakeoverReason::ExternalTakeover,
+                    TakeoverTrigger::KillSwitch,
+                    monotonic_us,
+                    now_monotonic_us,
+                ))
+            }
+            HumanInputEvent::KeyDown { monotonic_us } => {
+                ReviewInputOutcome::ExternalTakeover(self.pause_and_yield_record(
+                    TakeoverReason::ExternalTakeover,
+                    TakeoverTrigger::KeyDown,
+                    monotonic_us,
+                    now_monotonic_us,
+                ))
+            }
+            HumanInputEvent::PointerMove { x, y, monotonic_us } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return ReviewInputOutcome::Ignore;
+                }
+                if self.config.hud_exempt_during_review
+                    && geometry.is_some_and(|g| g.hud.contains(x, y))
+                {
+                    self.pointer_anchor = None;
+                    return ReviewInputOutcome::ExemptHudInteraction;
+                }
+                match self.evaluate_pointer_move(
+                    x,
+                    y,
+                    TakeoverReason::ExternalTakeover,
+                    monotonic_us,
+                    now_monotonic_us,
+                ) {
+                    ArbitrationDecision::Yield(yield_ev) => {
+                        ReviewInputOutcome::ExternalTakeover(yield_ev)
+                    }
+                    ArbitrationDecision::Ignore | ArbitrationDecision::ExemptHudInteraction => {
+                        ReviewInputOutcome::Ignore
+                    }
+                }
+            }
+            HumanInputEvent::PointerButton { x, y, monotonic_us } => match geometry {
+                Some(g) => match g.hit_test(x, y) {
+                    ReviewHudHit::ConfirmButton => ReviewInputOutcome::ConfirmClick,
+                    ReviewHudHit::RejectButton => ReviewInputOutcome::RejectClick,
+                    ReviewHudHit::HudBody => ReviewInputOutcome::ExemptHudInteraction,
+                    ReviewHudHit::Outside => {
+                        ReviewInputOutcome::ExternalTakeover(self.pause_and_yield_record(
+                            TakeoverReason::ExternalTakeover,
+                            TakeoverTrigger::PointerButton,
+                            monotonic_us,
+                            now_monotonic_us,
+                        ))
+                    }
+                },
+                // Fail closed when HUD geometry is absent or invalid.
+                None => ReviewInputOutcome::ExternalTakeover(self.pause_and_yield_record(
+                    TakeoverReason::ExternalTakeover,
+                    TakeoverTrigger::PointerButton,
+                    monotonic_us,
+                    now_monotonic_us,
+                )),
+            },
+        }
     }
 
     fn evaluate_pointer_move(
@@ -869,5 +1192,261 @@ mod tests {
         );
         assert!(HudBounds::from_array([f64::NAN, 0.0, 10.0, 10.0]).is_none());
         assert!(HudBounds::from_array([0.0, 0.0, 0.0, 10.0]).is_none());
+    }
+
+    fn sample_review_geometry() -> ReviewHudGeometry {
+        ReviewHudGeometry {
+            hud: HudBounds {
+                x: 400.0,
+                y: 200.0,
+                width: 320.0,
+                height: 140.0,
+            },
+            confirm_button: HudBounds {
+                x: 420.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+            reject_button: HudBounds {
+                x: 540.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+        }
+    }
+
+    #[test]
+    fn review_hud_geometry_validation_hit_test_and_atomic_seqlock() {
+        let geom = sample_review_geometry();
+        assert!(geom.is_valid());
+        assert_eq!(geom.hit_test(450.0, 305.0), ReviewHudHit::ConfirmButton);
+        assert_eq!(geom.hit_test(580.0, 305.0), ReviewHudHit::RejectButton);
+        assert_eq!(geom.hit_test(410.0, 220.0), ReviewHudHit::HudBody);
+        assert_eq!(geom.hit_test(100.0, 100.0), ReviewHudHit::Outside);
+        assert_eq!(geom.hit_test(f64::NAN, 220.0), ReviewHudHit::Outside);
+
+        // Button spilling outside HUD fails validation.
+        let invalid = ReviewHudGeometry {
+            reject_button: HudBounds {
+                x: 700.0,
+                y: 290.0,
+                width: 100.0,
+                height: 36.0,
+            },
+            ..geom
+        };
+        assert!(!invalid.is_valid());
+        assert_eq!(invalid.hit_test(450.0, 305.0), ReviewHudHit::Outside);
+
+        // Independent seqlock instance stores, loads, rejects invalid geometry, and clears.
+        let slot = AtomicReviewHudGeometry::new();
+        assert_eq!(slot.load(), None);
+        slot.store(Some(geom));
+        assert_eq!(slot.load(), Some(geom));
+        slot.store(Some(invalid));
+        assert_eq!(slot.load(), None);
+        slot.store(Some(geom));
+        assert_eq!(slot.load(), Some(geom));
+        slot.store(None);
+        assert_eq!(slot.load(), None);
+    }
+
+    #[test]
+    fn ff5_evaluate_review_input_handles_all_five_arbitration_branches() {
+        let geom = sample_review_geometry();
+        let mut arbiter = TakeoverArbiter::with_defaults();
+        arbiter.enter_review_pause(Some(geom.hud));
+
+        // 1. Moving 60 px inside HUD -> ExemptHudInteraction (0% user_takeover).
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerMove {
+                    x: 415.0,
+                    y: 240.0,
+                    monotonic_us: 1_000,
+                },
+                Some(geom),
+                1_010,
+            ),
+            ReviewInputOutcome::ExemptHudInteraction
+        );
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerMove {
+                    x: 475.0,
+                    y: 240.0,
+                    monotonic_us: 1_500,
+                },
+                Some(geom),
+                1_510,
+            ),
+            ReviewInputOutcome::ExemptHudInteraction
+        );
+        assert_eq!(arbiter.state(), SessionArbitrationState::ReviewPause);
+
+        // 2. Clicking inert HUD body -> ExemptHudInteraction (stays ReviewPause).
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerButton {
+                    x: 410.0,
+                    y: 220.0,
+                    monotonic_us: 2_000,
+                },
+                Some(geom),
+                2_010,
+            ),
+            ReviewInputOutcome::ExemptHudInteraction
+        );
+        assert_eq!(arbiter.state(), SessionArbitrationState::ReviewPause);
+
+        // 3. Clicking Confirm -> ConfirmClick (no takeover, does not pause).
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerButton {
+                    x: 460.0,
+                    y: 308.0,
+                    monotonic_us: 2_500,
+                },
+                Some(geom),
+                2_510,
+            ),
+            ReviewInputOutcome::ConfirmClick
+        );
+        assert_eq!(arbiter.state(), SessionArbitrationState::ReviewPause);
+
+        // 4. Clicking Reject -> RejectClick.
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerButton {
+                    x: 590.0,
+                    y: 308.0,
+                    monotonic_us: 3_000,
+                },
+                Some(geom),
+                3_010,
+            ),
+            ReviewInputOutcome::RejectClick
+        );
+        assert_eq!(arbiter.state(), SessionArbitrationState::ReviewPause);
+
+        // 5a. Clicking outside HUD -> ExternalTakeover & PausedByUser.
+        let outside_click = arbiter.evaluate_review_input(
+            HumanInputEvent::PointerButton {
+                x: 50.0,
+                y: 50.0,
+                monotonic_us: 3_500,
+            },
+            Some(geom),
+            3_620,
+        );
+        assert_eq!(
+            outside_click,
+            ReviewInputOutcome::ExternalTakeover(TakeoverYield {
+                reason: TakeoverReason::ExternalTakeover,
+                trigger: TakeoverTrigger::PointerButton,
+                session_state: SessionArbitrationState::PausedByUser,
+                event_monotonic_us: 3_500,
+                takeover_latency_us: 120,
+            })
+        );
+        assert_eq!(arbiter.state(), SessionArbitrationState::PausedByUser);
+
+        // 5b. PointerMove outside HUD >= 8 px -> ExternalTakeover (below 8 px -> Ignore).
+        arbiter.resume();
+        arbiter.enter_review_pause(Some(geom.hud));
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerMove {
+                    x: 100.0,
+                    y: 100.0,
+                    monotonic_us: 4_000,
+                },
+                Some(geom),
+                4_010,
+            ),
+            ReviewInputOutcome::Ignore
+        );
+        assert_eq!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerMove {
+                    x: 105.0,
+                    y: 100.0,
+                    monotonic_us: 4_100,
+                },
+                Some(geom),
+                4_110,
+            ),
+            ReviewInputOutcome::Ignore
+        );
+        assert!(matches!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerMove {
+                    x: 108.0,
+                    y: 100.0,
+                    monotonic_us: 4_200,
+                },
+                Some(geom),
+                4_250,
+            ),
+            ReviewInputOutcome::ExternalTakeover(TakeoverYield {
+                trigger: TakeoverTrigger::PointerMove,
+                ..
+            })
+        ));
+
+        // 5c. KeyDown -> ExternalTakeover.
+        arbiter.resume();
+        arbiter.enter_review_pause(Some(geom.hud));
+        assert!(matches!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::KeyDown {
+                    monotonic_us: 5_000,
+                },
+                Some(geom),
+                5_040,
+            ),
+            ReviewInputOutcome::ExternalTakeover(TakeoverYield {
+                trigger: TakeoverTrigger::KeyDown,
+                ..
+            })
+        ));
+
+        // 5d. KillSwitch -> ExternalTakeover.
+        arbiter.resume();
+        arbiter.enter_review_pause(Some(geom.hud));
+        assert!(matches!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::KillSwitch {
+                    monotonic_us: 6_000,
+                },
+                Some(geom),
+                6_030,
+            ),
+            ReviewInputOutcome::ExternalTakeover(TakeoverYield {
+                trigger: TakeoverTrigger::KillSwitch,
+                ..
+            })
+        ));
+
+        // 5e. Missing geometry fails closed on PointerButton.
+        arbiter.resume();
+        arbiter.enter_review_pause(None);
+        assert!(matches!(
+            arbiter.evaluate_review_input(
+                HumanInputEvent::PointerButton {
+                    x: 460.0,
+                    y: 308.0,
+                    monotonic_us: 7_000,
+                },
+                None,
+                7_020,
+            ),
+            ReviewInputOutcome::ExternalTakeover(TakeoverYield {
+                trigger: TakeoverTrigger::PointerButton,
+                ..
+            })
+        ));
     }
 }
