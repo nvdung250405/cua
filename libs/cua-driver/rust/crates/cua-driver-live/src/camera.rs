@@ -94,6 +94,7 @@ pub struct Film {
     pub sequence: u64,
     pub samples: u64,
     sampled_at: Option<Instant>,
+    enqueued_at: Option<Instant>,
     latest: Option<[u8; 32]>,
     recent: VecDeque<(Instant, Arc<Value>)>,
     // Why the latest capture attempt produced no frame, such as a modal.
@@ -119,6 +120,7 @@ impl Film {
             self.recent.pop_front();
         }
         self.sequence += 1;
+        self.enqueued_at = Some(Instant::now());
         let frame = Arc::new(frame);
         self.recent.push_back((at, frame.clone()));
         Some(frame)
@@ -536,6 +538,12 @@ impl Camera {
             .flatten()
     }
 
+    /// Latest frame capture timestamp observed by this camera, if any.
+    pub fn latest_sample_at(&self) -> Option<Instant> {
+        let film = self.film.borrow();
+        film.recent.back().map(|(at, _)| *at).or(film.sampled_at)
+    }
+
     pub async fn report(&mut self, log: &mut Journal, replay: Option<Capture>) -> Result<()> {
         let film = self.film.borrow().clone();
         let ended = self.ended();
@@ -543,6 +551,20 @@ impl Camera {
         let changes = film.sequence - self.reported.1;
         self.reported = (film.samples, film.sequence);
         let lost = changes.saturating_sub(HISTORY as u64);
+        if let Some(captured_at) = film.recent.back().map(|(at, _)| *at).or(film.sampled_at) {
+            log.mark_frame_captured(captured_at);
+        }
+        if let Some(enqueued_at) = film.enqueued_at {
+            log.mark_media_enqueued(enqueued_at);
+        }
+        if let Some(dispatched_us) = log.os_dispatched_us() {
+            if let Some((at, _)) = film.recent.back() {
+                if log.offset_us(*at) >= dispatched_us {
+                    log.mark_ui_repainted_if_unset(*at);
+                }
+            }
+        }
+        log.add_dropped_preview_frames(lost);
         let first = film.sequence - film.recent.len() as u64 + 1;
         let frames: Vec<_> = film
             .recent

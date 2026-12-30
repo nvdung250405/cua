@@ -988,18 +988,24 @@ impl Live {
             {
                 return Ok(now);
             }
-            let ready = tokio::select! {
-                _ = desktop.structure_changed(&mut seen, Duration::from_millis(120)) => false,
-                _ = tokio::time::sleep_until(end) => true,
-                _ = async {
+            let (ready, repainted) = tokio::select! {
+                _ = desktop.structure_changed(&mut seen, Duration::from_millis(120)) => (false, false),
+                _ = tokio::time::sleep_until(end) => (true, false),
+                changed = async {
                     match until {
                         program::WaitFor::Change => {
-                            camera.wait_for_change(end.saturating_duration_since(Instant::now())).await;
+                            camera.wait_for_change(end.saturating_duration_since(Instant::now())).await
                         }
-                        program::WaitFor::Window => camera.wait_for_end().await,
+                        program::WaitFor::Window => {
+                            camera.wait_for_end().await;
+                            false
+                        }
                     }
-                } => true,
+                } => (true, changed),
             };
+            if repainted {
+                log.mark_ui_repainted(camera.latest_sample_at().unwrap_or_else(Instant::now));
+            }
             if ready {
                 return self.windows(log).await;
             }
@@ -1108,6 +1114,7 @@ impl Live {
                 cua_driver_core::batch_tools::with_step_result(dispatch),
             )
             .await;
+            log.mark_os_dispatched(Instant::now());
             let reply = reply?;
             let data = if reply.is_error {
                 structured(&reply).unwrap_or_default()
@@ -1149,7 +1156,9 @@ impl Live {
                 // An app may still be processing queued keys after
                 // type_text returns. Do not blindly advance past that edit.
                 let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
-                if !camera.response_since(started, until).await {
+                if camera.response_since(started, until).await {
+                    log.mark_ui_repainted(camera.latest_sample_at().unwrap_or_else(Instant::now));
+                } else {
                     let pending = format!(
                         "Action {n}: text sent without a visual response. Outcome uncertain."
                     );
@@ -1280,6 +1289,7 @@ impl Live {
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
+        log.mark_frame_captured_if_unset(Instant::now());
         camera.renew(&frame);
         log.content.push(camera.settings.encode(frame).await?);
         Ok(view)

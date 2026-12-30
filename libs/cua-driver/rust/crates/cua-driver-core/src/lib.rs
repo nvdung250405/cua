@@ -114,6 +114,7 @@ pub mod interactive_input;
 pub mod ipc;
 pub mod lanes;
 pub mod launch_guard;
+pub mod live_telemetry;
 pub mod mcp_result;
 pub mod observations;
 pub mod os;

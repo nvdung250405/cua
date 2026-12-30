@@ -484,7 +484,8 @@ def pnpm_cmd(version: Optional[str] = None) -> str:
     # Windows has no sh shim: fall back to npx at the pinned version when the local major differs.
     if not version:
         return "pnpm"
-    local = sh(["pnpm", "--version"], cwd=Path(tempfile.gettempdir())).strip() if have("pnpm") else ""
+    pnpm_bin = shutil.which("pnpm")
+    local = sh([pnpm_bin, "--version"], cwd=Path(tempfile.gettempdir())).strip() if pnpm_bin else ""
     if local.split(".")[0] == version.split(".")[0]:
         return "pnpm"
     return f"npx -y pnpm@{version}"
@@ -763,6 +764,12 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
     if changes.touches(r"^libs/cua-driver/.*\.(rs|swift)$"):
         add(Check("spdx-driver", "SPDX headers (Cua Driver, MIT)", "python3 scripts/spdx-headers.py --check libs/cua-driver",
                   fix="python3 scripts/spdx-headers.py --apply libs/cua-driver", safe_fix=True))
+    if changes.touches(r"(^|/)(Cargo\.toml|package\.json|pyproject\.toml|Package\.swift|LICENSE[^/]*)$|^scripts/check-license-direction\.py$|^\.github/workflows/license-check\.yml$"):
+        add(Check("license-direction", "license direction (MIT -> permissive only)",
+                  "python3 scripts/check-license-direction.py --include-dev",
+                  tier="quick",
+                  hint="MIT packages may only depend on permissive internal packages (scripts/check-license-direction.py)",
+                  ci=(("license-check.yml", "python3 scripts/check-license-direction.py --include-dev"),)))
 
     # Each Spaces app has its own .prettierrc.yaml. Only the changed files are checked: some files are not
     # formatted yet, and each one is formatted the next time it changes. git lists the files, so a large
@@ -880,6 +887,14 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
                   fix="(cd libs/cua-driver/rust && cargo run --locked -q -p cua-driver-contract --bin cua-contract-gen -- all)",
                   safe_fix=True, tools=("cargo",), group="cargo:libs/cua-driver/rust", tier="build",
                   ci=(("ci-cua-driver-contract-clients.yml", "cargo run --locked -p cua-driver-contract --bin cua-contract-gen -- all --check"),)))
+    if ctx.crate_trigger(changes, "libs/cua-driver/rust", ["cua-driver-bindgen", "cua-driver-sdk", "cua-driver-core"],
+                         r"^libs/cua-driver/rust/include/cua_driver_abi\.h$"):
+        add(Check("driver-abi-header", "Cua Driver public C ABI header is current",
+                  "cargo run --locked -p cua-driver-bindgen --bin cua-driver-abi-header -- --check",
+                  cwd="libs/cua-driver/rust",
+                  fix="(cd libs/cua-driver/rust && cargo run --locked -p cua-driver-bindgen --bin cua-driver-abi-header)",
+                  safe_fix=True, tools=("cargo",), group="cargo:libs/cua-driver/rust", tier="build",
+                  ci=(("ci-cua-driver-contract-clients.yml", "cargo run --locked -p cua-driver-bindgen --bin cua-driver-abi-header -- --check"),)))
     if ctx.crate_trigger(changes, "libs/cua-driver/rust", ["cua-driver-sdk", "cua-driver-bindgen"],
                          r"^libs/cua-driver/(scripts/generate-uniffi-bindings\.mjs$|python/src/cua_driver/_native|typescript/src/native/)"):
         add(Check("driver-bindings", "Cua Driver UniFFI bindings are current (release build)",
@@ -914,7 +929,7 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
 
     # Self-tests for this tool and the CI helper scripts.
     if changes.touches(
-        r"^(bin/ci$|scripts/ci/|scripts/spdx-headers\.py$|\.github/workflows/|.*\.sh$|"
+        r"^(bin/ci$|scripts/ci/|scripts/spdx-headers\.py$|scripts/check-license-direction\.py$|\.github/workflows/|.*\.sh$|"
         r"CLAUDE\.md$|libs/cua-driver/rust/.*\.rs$|libs/(cua|cua-spacesd|cua-driver)/(.*/)?Cargo\.toml$|"
         r"libs/cua-driver/rust/crates/[^/]+/models/|"
         r"libs/cua-spacesd/crates/cua-spacesd-desktop/tests/no_native_input\.rs$|"

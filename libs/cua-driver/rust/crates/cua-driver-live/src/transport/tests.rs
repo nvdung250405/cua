@@ -301,3 +301,78 @@ fn only_live_labels_get_the_connection_suffix() {
     // The transport ID, the unnamed session, stays unchanged.
     assert_eq!(scoped("mcp-first"), "mcp-first");
 }
+
+#[tokio::test]
+async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
+    let req: Request =
+        serde_json::from_value(json!({"jsonrpc":"2.0","method":"tools/list","id":1})).unwrap();
+    let (_publisher, mut viewer) = preview::channel();
+    let tool_names = |reply: Response| -> Vec<String> {
+        let value = serde_json::to_value(&reply).unwrap();
+        value["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+            .collect()
+    };
+
+    // Single-PID mode (`cua-driver mcp --pid PID`) exposes only `computer`.
+    let single_pid_tools = tools(None);
+    let single_pid_reply = answer(
+        &req,
+        json!(1),
+        &mut viewer,
+        &single_pid_tools,
+        None,
+        false,
+        mcp_wire::ProtocolEra::Modern,
+    )
+    .await;
+    assert_eq!(tool_names(single_pid_reply), vec!["computer"]);
+
+    // Default desktop packed mode (`cua-driver mcp`) exposes at most
+    // `["apps", "computer", "browser"]` (or `["apps", "computer"]` when
+    // browser policy is off), never opt-in overlay/realtime tools.
+    let sdk = crate::sdk_adapter::host_driver();
+    let mut desktop = Desktop::load(sdk.clone()).await.unwrap();
+    let packed_tools = tools(Some(&desktop));
+    let packed_reply = answer(
+        &req,
+        json!(2),
+        &mut viewer,
+        &packed_tools,
+        Some(&desktop),
+        false,
+        mcp_wire::ProtocolEra::Modern,
+    )
+    .await;
+    let packed_names = tool_names(packed_reply);
+    let expected_default = if desktop.browser.is_some() {
+        vec!["apps", "computer", "browser"]
+    } else {
+        vec!["apps", "computer"]
+    };
+    assert_eq!(packed_names, expected_default);
+    assert!(!packed_names.iter().any(|name| name == "overlay"));
+    assert!(packed_names
+        .iter()
+        .all(|name| matches!(name.as_str(), "apps" | "browser" | "computer")));
+
+    // Explicitly verify policy-disabled browser packed surface.
+    desktop.browser = None;
+    let no_browser_tools = tools(Some(&desktop));
+    let no_browser_reply = answer(
+        &req,
+        json!(3),
+        &mut viewer,
+        &no_browser_tools,
+        Some(&desktop),
+        false,
+        mcp_wire::ProtocolEra::Modern,
+    )
+    .await;
+    assert_eq!(tool_names(no_browser_reply), vec!["apps", "computer"]);
+
+    sdk.shutdown().await.unwrap();
+}
