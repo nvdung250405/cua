@@ -17,12 +17,12 @@
       "variant": "container",
       "summary": "Linux desktop with cua-spacesd and Chromium. Starts in seconds.",
       "spacesd": true,
-      "digest": "sha256:d4dd4c83d2091c7c61ad12393cb44d3bb81167b777df5730e3ce73e529f26407",
+      "digest": "sha256:ba25cc7555f4d8e84f4df46244ff50ed376c83de27bed8eeec04a586af7ade26",
       "sizes": {
-        "digest": "sha256:d4dd4c83d2091c7c61ad12393cb44d3bb81167b777df5730e3ce73e529f26407",
+        "digest": "sha256:ba25cc7555f4d8e84f4df46244ff50ed376c83de27bed8eeec04a586af7ade26",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:10726c8e0dcfc800a1a8556eafdc86596624265b6f3fe53ce1b8eca36c0881e7", "download": 1391846974, "unpacked": 3478188544, "disk": 3478188544 },
-          { "arch": "arm64", "manifest": "sha256:fa6cda3edeb1407065045b8ef6127a0700db563cea2a666d896457e1a3e77561", "download": 1311951664, "unpacked": 3330157056, "disk": 3330157056 }
+          { "arch": "amd64", "manifest": "sha256:65811df580a46b1f06f8537e81768c8e68ca0d4cae26f0f130f5c84942a51ab7", "download": 1387933985, "unpacked": 3468150784, "disk": 3468150784 },
+          { "arch": "arm64", "manifest": "sha256:6738fd39507199de0af5ffa5feb5d8adcae6b3e55d99e4ac52fb663f45876938", "download": 1309079924, "unpacked": 3323424256, "disk": 3323424256 }
         ]
       },
       "browsers": ["chromium", "firefox"],
@@ -43,12 +43,12 @@
       "variant": "vm",
       "summary": "The same Linux desktop as a full VM. Lowest input latency.",
       "spacesd": true,
-      "digest": "sha256:a0ba50a7cafbcc032281af2873053e8621975d5639b696a80a1ad101001fe17a",
+      "digest": "sha256:d3c4577b203cb5e0cbdf92bbc6089f599e59881ca436dd681e899419f6e2af01",
       "sizes": {
-        "digest": "sha256:a0ba50a7cafbcc032281af2873053e8621975d5639b696a80a1ad101001fe17a",
+        "digest": "sha256:d3c4577b203cb5e0cbdf92bbc6089f599e59881ca436dd681e899419f6e2af01",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:c2e0ebe68521f1c16f62a3d46763b5b47d2203c451a430f16e43f5bac03d621c", "download": 1408574229, "unpacked": 1423048704, "disk": 21474836480 },
-          { "arch": "arm64", "manifest": "sha256:e28817ae1640c5e35b9d0ad81cdde83cbaea3bf34e078ef36b8918e0be3efe38", "download": 1346089266, "unpacked": 1361117184, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:ae04bb5b7e89547b885868ba991ec8638ca802e22ab765783f588b3ed50bbbbb", "download": 1404876379, "unpacked": 1418985472, "disk": 21474836480 },
+          { "arch": "arm64", "manifest": "sha256:d6ae97a6982990bb761e2a1a3c2ed3715acc66e6bca5a4a9d14071d22e4e5910", "download": 1343373132, "unpacked": 1358692352, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium", "firefox"],
@@ -69,12 +69,12 @@
       "variant": "container",
       "summary": "The minimal Linux desktop: cua-spacesd, the cua CLI and Chromium, no dev tooling. What CI and benchmarks run, and the home of an agent that makes child Spaces.",
       "spacesd": true,
-      "digest": "sha256:f734203dc00333a0698c8e72e56531db5ba51f282a087a271a0976af4b9305d8",
+      "digest": "sha256:d398f2805f083b47b7f2c42fd0c8af4742de95c1b754c03ee5a579670d5d7d6a",
       "sizes": {
-        "digest": "sha256:f734203dc00333a0698c8e72e56531db5ba51f282a087a271a0976af4b9305d8",
+        "digest": "sha256:d398f2805f083b47b7f2c42fd0c8af4742de95c1b754c03ee5a579670d5d7d6a",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:21db97c261e746ccc36399805c008493f5e28b462022c40ad2e206701bccb92f", "download": 609940780, "unpacked": 1485597696, "disk": 1485597696 },
-          { "arch": "arm64", "manifest": "sha256:a41a402824a29b6b17bde115ad43486704a2295258de7a281160e118da9d0f0f", "download": 599309905, "unpacked": 1505694720, "disk": 1505694720 }
+          { "arch": "amd64", "manifest": "sha256:6e1e4517d474eccd16dc7ec2587f520ddcf4400810927ad25b84667a60ecf92a", "download": 606024568, "unpacked": 1475559936, "disk": 1475559936 },
+          { "arch": "arm64", "manifest": "sha256:91f5b1bf76fcf0d379b28a934e0e8319ebd858f28d4f01314658eca6649c46a2", "download": 596447649, "unpacked": 1498961408, "disk": 1498961408 }
         ]
       },
       "browsers": ["chromium"],
@@ -95,12 +95,12 @@
       "variant": "vm",
       "summary": "The minimal Linux desktop, with the cua CLI, as a full VM.",
       "spacesd": true,
-      "digest": "sha256:59eeefb123a041b015578ddaec3ed1c146985ee8c72c99fa33028521f8d95445",
+      "digest": "sha256:08654d9921ef9a723a5e23b5736501ef988643a1aa2bc496e640da3b12c7a475",
       "sizes": {
-        "digest": "sha256:59eeefb123a041b015578ddaec3ed1c146985ee8c72c99fa33028521f8d95445",
+        "digest": "sha256:08654d9921ef9a723a5e23b5736501ef988643a1aa2bc496e640da3b12c7a475",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:c3724eae07a3383b9f920dab7163450b20ae905beda3675c21148385716fb53a", "download": 659396939, "unpacked": 667615232, "disk": 21474836480 },
-          { "arch": "arm64", "manifest": "sha256:098cb0243fb9eae23e7a7a2edc057e1f84d7096f062f8aedd7d583ff6e1897c2", "download": 662408056, "unpacked": 670629888, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:de161452497de9dc94664f453e9034cde50d2fe563c146e74979b95859e71e61", "download": 655748772, "unpacked": 663683072, "disk": 21474836480 },
+          { "arch": "arm64", "manifest": "sha256:bb2f2edaa639b3e14644e33820c388259e57532c76d1ffbff0ed22972d2be039", "download": 659677055, "unpacked": 667811840, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],
@@ -155,11 +155,11 @@
       "variant": "vm",
       "summary": "Windows VM with cua-spacesd and cua-driver.",
       "spacesd": true,
-      "digest": "sha256:38600ce6cbdf0159a1ed3624dba75c69bdb6e61af2ca190b03e8d91e983c8d5d",
+      "digest": "sha256:09c2465b920e8e46c64b77022e35003f3a3ace68172e64c36e9f489e3bb7336c",
       "sizes": {
-        "digest": "sha256:38600ce6cbdf0159a1ed3624dba75c69bdb6e61af2ca190b03e8d91e983c8d5d",
+        "digest": "sha256:09c2465b920e8e46c64b77022e35003f3a3ace68172e64c36e9f489e3bb7336c",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:0c62d15cab95759545019933a804e00663b2fee9212c19390181c7acb2235c57", "download": 7191980451, "unpacked": 7259095040, "disk": 68719476736 }
+          { "arch": "amd64", "manifest": "sha256:539fb8ddc479e2a159d2022a608b7f4d75892afee982fb22264f3e7739f7b9f4", "download": 7219511901, "unpacked": 7286816768, "disk": 68719476736 }
         ]
       },
       "browsers": ["edge"],
@@ -180,11 +180,11 @@
       "variant": "vm",
       "summary": "The containerDisk the Windows VM boots. Resolved from windows:2022; not offered on its own.",
       "spacesd": true,
-      "digest": "sha256:fbb75d1775b7e50a92f3ed934086f0f2c69d3d161d9b60d1bac1ec4011497e4c",
+      "digest": "sha256:8cf3c37f3ae8b46ff35786918ccd0b836e305636c246cdd3ae62e8b0f9ac4e65",
       "sizes": {
-        "digest": "sha256:fbb75d1775b7e50a92f3ed934086f0f2c69d3d161d9b60d1bac1ec4011497e4c",
+        "digest": "sha256:8cf3c37f3ae8b46ff35786918ccd0b836e305636c246cdd3ae62e8b0f9ac4e65",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:0c62d15cab95759545019933a804e00663b2fee9212c19390181c7acb2235c57", "download": 7191980451, "unpacked": 7259095040, "disk": 68719476736 }
+          { "arch": "amd64", "manifest": "sha256:539fb8ddc479e2a159d2022a608b7f4d75892afee982fb22264f3e7739f7b9f4", "download": 7219511901, "unpacked": 7286816768, "disk": 68719476736 }
         ]
       },
       "browsers": ["edge"],
@@ -368,11 +368,11 @@
       "variant": "vm",
       "summary": "Omarchy edge (Arch, Hyprland) VM with Omarchy's cua-driver and Hyprland input plugin, plus cua-spacesd.",
       "spacesd": true,
-      "digest": "sha256:e4cbace3181064ac86c6f2391bb5a1af8cdfe3aab44ed10bac60a1e0dac3e6fb",
+      "digest": "sha256:7f8f638df1c5d3ef96edb5592a208d763d9bd5fa83a2910a50c76da6f1cc0353",
       "sizes": {
-        "digest": "sha256:e4cbace3181064ac86c6f2391bb5a1af8cdfe3aab44ed10bac60a1e0dac3e6fb",
+        "digest": "sha256:7f8f638df1c5d3ef96edb5592a208d763d9bd5fa83a2910a50c76da6f1cc0353",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:93b4e91ffd2949fa387096afab3490ca5eb2e994931767adf5b39e978de9b00e", "download": 1887181250, "unpacked": 1905459200, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:72eef775392fc6a787a8b139b17b3b1249fabe9987a04ee5019293ac90c55c10", "download": 1997286752, "unpacked": 2016018432, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],
@@ -391,11 +391,11 @@
       "variant": "vm",
       "summary": "The containerDisk the Omarchy VM boots. Resolved from omarchy:edge; not offered on its own.",
       "spacesd": true,
-      "digest": "sha256:cd3c0c9650945037632ec65c5be34c7ed41243b63a3b4e9bba49754910ab619f",
+      "digest": "sha256:843031557b23c9838b5f3d8a6fe629da0f551f76d486cc5c71912af62e7d7c6f",
       "sizes": {
-        "digest": "sha256:cd3c0c9650945037632ec65c5be34c7ed41243b63a3b4e9bba49754910ab619f",
+        "digest": "sha256:843031557b23c9838b5f3d8a6fe629da0f551f76d486cc5c71912af62e7d7c6f",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:93b4e91ffd2949fa387096afab3490ca5eb2e994931767adf5b39e978de9b00e", "download": 1887181250, "unpacked": 1905459200, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:72eef775392fc6a787a8b139b17b3b1249fabe9987a04ee5019293ac90c55c10", "download": 1997286752, "unpacked": 2016018432, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],
