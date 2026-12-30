@@ -44,6 +44,78 @@ pub const DEFAULT_MOUSE_THRESHOLD_PX: u16 = 8;
 pub const MIN_MOUSE_THRESHOLD_PX: u16 = 1;
 pub const MAX_MOUSE_THRESHOLD_PX: u16 = 64;
 
+/// Phase 2A/2B guardrail and `ReviewPause` contract bounds (ADR-002).
+pub const DEFAULT_TIER2_TIMEOUT_MS: u64 = 20;
+pub const MIN_TIER2_TIMEOUT_MS: u64 = 1;
+pub const MAX_TIER2_TIMEOUT_MS: u64 = 100;
+
+pub const DEFAULT_REVIEW_TIMEOUT_MS: u64 = 15_000;
+pub const MIN_REVIEW_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_REVIEW_TIMEOUT_MS: u64 = 120_000;
+
+pub const MAX_POLICY_PATTERNS: usize = 128;
+pub const MAX_POLICY_PATTERN_CHARS: usize = 128;
+pub const MAX_REVIEW_ID_CHARS: usize = 64;
+pub const MAX_REVIEW_SUMMARY_CHARS: usize = 160;
+
+/// Default irreversible action labels classified as `IrreversibleWrite` by the
+/// Tier-1 deterministic guardrail engine.
+pub const DEFAULT_IRREVERSIBLE_LABEL_PATTERNS: &[&str] = &[
+    "send",
+    "delete",
+    "remove",
+    "pay",
+    "transfer",
+    "merge",
+    "approve",
+    "submit",
+    "purchase",
+    "destroy",
+    "reset",
+    "wipe",
+    "format",
+    "publish",
+    "confirm order",
+    "wire",
+    "sign out",
+    "revoke",
+    "drop",
+];
+
+/// Default terminal/shell process names matched as sensitive contexts.
+pub const DEFAULT_SENSITIVE_TERMINAL_PATTERNS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wt",
+    "bash",
+    "zsh",
+    "terminal",
+    "iterm2",
+    "wezterm",
+    "alacritty",
+    "kitty",
+];
+
+/// Default password-manager process names matched as sensitive contexts.
+pub const DEFAULT_SENSITIVE_PASSWORD_MANAGER_PATTERNS: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keychain",
+];
+
+/// Default browser URL/host tokens matched as sensitive contexts.
+pub const DEFAULT_SENSITIVE_URL_PATTERNS: &[&str] = &[
+    "bank",
+    "checkout",
+    "billing",
+    "oauth",
+    "admin",
+    "console.aws",
+    "dash.cloudflare",
+];
+
 /// Validation error emitted when a copilot contract payload violates a bound
 /// or ADR invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -644,6 +716,333 @@ pub struct UserTakeoverInterrupt {
     pub unattempted_actions: usize,
 }
 
+/// Operating mode of the optional Tier-2 semantic guardrail (ADR-002).
+///
+/// Phase 2A locks the default to [`Tier2Mode::Off`] so every ambiguous or
+/// irreversible write fails closed directly to `ReviewPause`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier2Mode {
+    #[default]
+    Off,
+    Shadow,
+    Enforce,
+}
+
+/// Fail-closed policy mode when a guardrail check errors or times out.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FailMode {
+    #[default]
+    ClosedToReview,
+}
+
+/// Human resolution choice for a pending `ReviewPause` gate.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Confirm,
+    Reject,
+}
+
+/// Contract-level action risk tier mirroring `cua_driver_core::live_telemetry::RiskTier`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardRiskTier {
+    ReadOnly,
+    ReversibleWrite,
+    AmbiguousWrite,
+    IrreversibleWrite,
+}
+
+/// Rule classifying a sensitive process, password manager, terminal, or URL/host.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SensitiveProcessRule {
+    pub name_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_tier: Option<GuardRiskTier>,
+}
+
+impl SensitiveProcessRule {
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if self.name_pattern.trim().is_empty() {
+            return Err(CopilotContractError::new(
+                "sensitive_process_rules.name_pattern",
+                "name_pattern must not be empty",
+            ));
+        }
+        if self.name_pattern.chars().count() > MAX_POLICY_PATTERN_CHARS {
+            return Err(CopilotContractError::new(
+                "sensitive_process_rules.name_pattern",
+                format!("name_pattern exceeds {MAX_POLICY_PATTERN_CHARS} characters"),
+            ));
+        }
+        if let Some(role) = &self.role_filter {
+            if role.trim().is_empty() {
+                return Err(CopilotContractError::new(
+                    "sensitive_process_rules.role_filter",
+                    "role_filter must not be empty when specified",
+                ));
+            }
+            if role.chars().count() > MAX_POLICY_PATTERN_CHARS {
+                return Err(CopilotContractError::new(
+                    "sensitive_process_rules.role_filter",
+                    format!("role_filter exceeds {MAX_POLICY_PATTERN_CHARS} characters"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+const fn default_tier2_timeout_ms() -> u64 {
+    DEFAULT_TIER2_TIMEOUT_MS
+}
+
+const fn default_review_timeout_ms() -> u64 {
+    DEFAULT_REVIEW_TIMEOUT_MS
+}
+
+fn default_irreversible_label_patterns() -> Vec<String> {
+    DEFAULT_IRREVERSIBLE_LABEL_PATTERNS
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect()
+}
+
+fn default_sensitive_process_rules() -> Vec<SensitiveProcessRule> {
+    let mut rules = Vec::with_capacity(
+        DEFAULT_SENSITIVE_TERMINAL_PATTERNS.len()
+            + DEFAULT_SENSITIVE_PASSWORD_MANAGER_PATTERNS.len()
+            + DEFAULT_SENSITIVE_URL_PATTERNS.len(),
+    );
+    for pattern in DEFAULT_SENSITIVE_TERMINAL_PATTERNS {
+        rules.push(SensitiveProcessRule {
+            name_pattern: (*pattern).to_owned(),
+            role_filter: Some("terminal".to_owned()),
+            force_tier: None,
+        });
+    }
+    for pattern in DEFAULT_SENSITIVE_PASSWORD_MANAGER_PATTERNS {
+        rules.push(SensitiveProcessRule {
+            name_pattern: (*pattern).to_owned(),
+            role_filter: Some("password_manager".to_owned()),
+            force_tier: Some(GuardRiskTier::IrreversibleWrite),
+        });
+    }
+    for pattern in DEFAULT_SENSITIVE_URL_PATTERNS {
+        rules.push(SensitiveProcessRule {
+            name_pattern: (*pattern).to_owned(),
+            role_filter: Some("url".to_owned()),
+            force_tier: Some(GuardRiskTier::IrreversibleWrite),
+        });
+    }
+    rules
+}
+
+/// Configuration for the Tier-1 deterministic `ActionRiskPolicy` guardrail and
+/// `ReviewPause` escalation contract (ADR-002).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActionRiskPolicyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_irreversible_label_patterns")]
+    pub irreversible_label_patterns: Vec<String>,
+    #[serde(default = "default_sensitive_process_rules")]
+    pub sensitive_process_rules: Vec<SensitiveProcessRule>,
+    #[serde(default)]
+    pub tier2_mode: Tier2Mode,
+    #[serde(default = "default_tier2_timeout_ms")]
+    pub tier2_timeout_ms: u64,
+    #[serde(default = "default_review_timeout_ms")]
+    pub review_timeout_ms: u64,
+    #[serde(default)]
+    pub fail_mode: FailMode,
+}
+
+impl Default for ActionRiskPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            irreversible_label_patterns: default_irreversible_label_patterns(),
+            sensitive_process_rules: default_sensitive_process_rules(),
+            tier2_mode: Tier2Mode::Off,
+            tier2_timeout_ms: DEFAULT_TIER2_TIMEOUT_MS,
+            review_timeout_ms: DEFAULT_REVIEW_TIMEOUT_MS,
+            fail_mode: FailMode::ClosedToReview,
+        }
+    }
+}
+
+impl ActionRiskPolicyConfig {
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if !(MIN_TIER2_TIMEOUT_MS..=MAX_TIER2_TIMEOUT_MS).contains(&self.tier2_timeout_ms) {
+            return Err(CopilotContractError::new(
+                "tier2_timeout_ms",
+                format!(
+                    "tier2_timeout_ms must be between {MIN_TIER2_TIMEOUT_MS} and {MAX_TIER2_TIMEOUT_MS}"
+                ),
+            ));
+        }
+        if !(MIN_REVIEW_TIMEOUT_MS..=MAX_REVIEW_TIMEOUT_MS).contains(&self.review_timeout_ms) {
+            return Err(CopilotContractError::new(
+                "review_timeout_ms",
+                format!(
+                    "review_timeout_ms must be between {MIN_REVIEW_TIMEOUT_MS} and {MAX_REVIEW_TIMEOUT_MS}"
+                ),
+            ));
+        }
+        if self.enabled && self.irreversible_label_patterns.is_empty() {
+            return Err(CopilotContractError::new(
+                "irreversible_label_patterns",
+                "irreversible_label_patterns must not be empty when policy is enabled (fail-closed)",
+            ));
+        }
+        if self.irreversible_label_patterns.len() > MAX_POLICY_PATTERNS {
+            return Err(CopilotContractError::new(
+                "irreversible_label_patterns",
+                format!("at most {MAX_POLICY_PATTERNS} irreversible label patterns are allowed"),
+            ));
+        }
+        for pattern in &self.irreversible_label_patterns {
+            if pattern.trim().is_empty() {
+                return Err(CopilotContractError::new(
+                    "irreversible_label_patterns",
+                    "irreversible label pattern must not be empty",
+                ));
+            }
+            if pattern.chars().count() > MAX_POLICY_PATTERN_CHARS {
+                return Err(CopilotContractError::new(
+                    "irreversible_label_patterns",
+                    format!(
+                        "irreversible label pattern exceeds {MAX_POLICY_PATTERN_CHARS} characters"
+                    ),
+                ));
+            }
+        }
+        if self.sensitive_process_rules.len() > MAX_POLICY_PATTERNS {
+            return Err(CopilotContractError::new(
+                "sensitive_process_rules",
+                format!("at most {MAX_POLICY_PATTERNS} sensitive process rules are allowed"),
+            ));
+        }
+        for rule in &self.sensitive_process_rules {
+            rule.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Prompt payload emitted for a pending `ReviewPause` confirmation gate.
+///
+/// Zero-PII (FF-3) invariant: `display_summary` is rendered ONLY for human
+/// inspection on the local `ReviewPause` HUD and MUST NEVER be written into
+/// `_meta["ai.cua/live"]` or `LiveWideEvent` telemetry sinks.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPromptDescriptor {
+    pub review_id: String,
+    pub action_kind: String,
+    pub risk_tier: GuardRiskTier,
+    pub reason_code: String,
+    pub expires_in_ms: u64,
+    /// Human-readable banner summary for the local `ReviewPause` HUD ONLY.
+    /// Forbidden in telemetry (`FF-3`).
+    pub display_summary: String,
+}
+
+impl ReviewPromptDescriptor {
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if self.review_id.trim().is_empty() {
+            return Err(CopilotContractError::new(
+                "review_id",
+                "review_id must not be empty",
+            ));
+        }
+        if self.review_id.chars().count() > MAX_REVIEW_ID_CHARS {
+            return Err(CopilotContractError::new(
+                "review_id",
+                format!("review_id exceeds {MAX_REVIEW_ID_CHARS} characters"),
+            ));
+        }
+        if self.action_kind.trim().is_empty() {
+            return Err(CopilotContractError::new(
+                "action_kind",
+                "action_kind must not be empty",
+            ));
+        }
+        if self.action_kind.chars().count() > MAX_REVIEW_ID_CHARS {
+            return Err(CopilotContractError::new(
+                "action_kind",
+                format!("action_kind exceeds {MAX_REVIEW_ID_CHARS} characters"),
+            ));
+        }
+        if self.reason_code.trim().is_empty() {
+            return Err(CopilotContractError::new(
+                "reason_code",
+                "reason_code must not be empty",
+            ));
+        }
+        if self.reason_code.chars().count() > MAX_REVIEW_ID_CHARS {
+            return Err(CopilotContractError::new(
+                "reason_code",
+                format!("reason_code exceeds {MAX_REVIEW_ID_CHARS} characters"),
+            ));
+        }
+        if !(MIN_REVIEW_TIMEOUT_MS..=MAX_REVIEW_TIMEOUT_MS).contains(&self.expires_in_ms) {
+            return Err(CopilotContractError::new(
+                "expires_in_ms",
+                format!(
+                    "expires_in_ms must be between {MIN_REVIEW_TIMEOUT_MS} and {MAX_REVIEW_TIMEOUT_MS}"
+                ),
+            ));
+        }
+        if self.display_summary.trim().is_empty() {
+            return Err(CopilotContractError::new(
+                "display_summary",
+                "display_summary must not be empty",
+            ));
+        }
+        if self.display_summary.chars().count() > MAX_REVIEW_SUMMARY_CHARS {
+            return Err(CopilotContractError::new(
+                "display_summary",
+                format!("display_summary exceeds {MAX_REVIEW_SUMMARY_CHARS} characters"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Control-plane input resolving a pending `ReviewPause` gate.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDecisionInput {
+    pub review_id: String,
+    pub decision: ReviewDecision,
+}
+
+impl ReviewDecisionInput {
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if self.review_id.trim().is_empty() {
+            return Err(CopilotContractError::new(
+                "review_id",
+                "review_id must not be empty",
+            ));
+        }
+        if self.review_id.chars().count() > MAX_REVIEW_ID_CHARS {
+            return Err(CopilotContractError::new(
+                "review_id",
+                format!("review_id exceeds {MAX_REVIEW_ID_CHARS} characters"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1394,220 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains(retired), "{err}");
         }
+    }
+
+    #[test]
+    fn action_risk_policy_config_defaults_round_trip_and_validate_bounds() {
+        let cfg = ActionRiskPolicyConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.tier2_mode, Tier2Mode::Off);
+        assert_eq!(cfg.tier2_timeout_ms, DEFAULT_TIER2_TIMEOUT_MS);
+        assert_eq!(cfg.review_timeout_ms, DEFAULT_REVIEW_TIMEOUT_MS);
+        assert_eq!(cfg.fail_mode, FailMode::ClosedToReview);
+        assert_eq!(
+            cfg.irreversible_label_patterns.len(),
+            DEFAULT_IRREVERSIBLE_LABEL_PATTERNS.len()
+        );
+        assert!(cfg
+            .sensitive_process_rules
+            .iter()
+            .any(|rule| rule.name_pattern == "powershell"));
+        assert!(cfg
+            .sensitive_process_rules
+            .iter()
+            .any(|rule| rule.name_pattern == "1password"));
+        assert!(cfg
+            .sensitive_process_rules
+            .iter()
+            .any(|rule| rule.name_pattern == "console.aws"));
+        assert!(cfg.validate().is_ok());
+
+        // Empty JSON object deserializes to full safe defaults.
+        let from_empty: ActionRiskPolicyConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(from_empty, cfg);
+
+        // Full round-trip.
+        let reparsed: ActionRiskPolicyConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        // Unknown fields rejected.
+        assert!(serde_json::from_value::<ActionRiskPolicyConfig>(json!({
+            "unknown_policy_field": true
+        }))
+        .is_err());
+
+        // Timeout bounds.
+        for bad_t2 in [0, MAX_TIER2_TIMEOUT_MS + 1] {
+            let bad = ActionRiskPolicyConfig {
+                tier2_timeout_ms: bad_t2,
+                ..ActionRiskPolicyConfig::default()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "tier2_timeout_ms");
+        }
+        for bad_review in [MIN_REVIEW_TIMEOUT_MS - 1, MAX_REVIEW_TIMEOUT_MS + 1] {
+            let bad = ActionRiskPolicyConfig {
+                review_timeout_ms: bad_review,
+                ..ActionRiskPolicyConfig::default()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "review_timeout_ms");
+        }
+
+        // Fail-closed: empty irreversible patterns rejected when enabled == true,
+        // allowed only when explicitly disabled.
+        let empty_enabled = ActionRiskPolicyConfig {
+            enabled: true,
+            irreversible_label_patterns: Vec::new(),
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert_eq!(
+            empty_enabled.validate().unwrap_err().field,
+            "irreversible_label_patterns"
+        );
+        let empty_disabled = ActionRiskPolicyConfig {
+            enabled: false,
+            irreversible_label_patterns: Vec::new(),
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert!(empty_disabled.validate().is_ok());
+
+        // Pattern count, blank, and oversized length bounds.
+        let too_many_labels = ActionRiskPolicyConfig {
+            irreversible_label_patterns: (0..=MAX_POLICY_PATTERNS)
+                .map(|i| format!("pat-{i}"))
+                .collect(),
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert_eq!(
+            too_many_labels.validate().unwrap_err().field,
+            "irreversible_label_patterns"
+        );
+        let blank_label = ActionRiskPolicyConfig {
+            irreversible_label_patterns: vec!["   ".to_owned()],
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert_eq!(
+            blank_label.validate().unwrap_err().field,
+            "irreversible_label_patterns"
+        );
+        let long_label = ActionRiskPolicyConfig {
+            irreversible_label_patterns: vec!["a".repeat(MAX_POLICY_PATTERN_CHARS + 1)],
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert_eq!(
+            long_label.validate().unwrap_err().field,
+            "irreversible_label_patterns"
+        );
+
+        let too_many_rules = ActionRiskPolicyConfig {
+            sensitive_process_rules: (0..=MAX_POLICY_PATTERNS)
+                .map(|i| SensitiveProcessRule {
+                    name_pattern: format!("proc-{i}"),
+                    role_filter: None,
+                    force_tier: None,
+                })
+                .collect(),
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert_eq!(
+            too_many_rules.validate().unwrap_err().field,
+            "sensitive_process_rules"
+        );
+        let blank_rule = ActionRiskPolicyConfig {
+            sensitive_process_rules: vec![SensitiveProcessRule {
+                name_pattern: "  ".to_owned(),
+                role_filter: None,
+                force_tier: None,
+            }],
+            ..ActionRiskPolicyConfig::default()
+        };
+        assert_eq!(
+            blank_rule.validate().unwrap_err().field,
+            "sensitive_process_rules.name_pattern"
+        );
+    }
+
+    #[test]
+    fn review_prompt_and_decision_contracts_validate_and_generate_schemas() {
+        let prompt = ReviewPromptDescriptor {
+            review_id: "rev-0001".to_owned(),
+            action_kind: "click".to_owned(),
+            risk_tier: GuardRiskTier::IrreversibleWrite,
+            reason_code: "irreversible_label".to_owned(),
+            expires_in_ms: DEFAULT_REVIEW_TIMEOUT_MS,
+            display_summary: "Confirm click on Send button".to_owned(),
+        };
+        assert!(prompt.validate().is_ok());
+        let encoded_prompt = serde_json::to_value(&prompt).unwrap();
+        assert_eq!(encoded_prompt["risk_tier"], json!("irreversible_write"));
+        assert_eq!(
+            serde_json::from_value::<ReviewPromptDescriptor>(encoded_prompt).unwrap(),
+            prompt
+        );
+
+        let bad_review_id = ReviewPromptDescriptor {
+            review_id: "r".repeat(MAX_REVIEW_ID_CHARS + 1),
+            ..prompt.clone()
+        };
+        assert_eq!(bad_review_id.validate().unwrap_err().field, "review_id");
+
+        let bad_summary = ReviewPromptDescriptor {
+            display_summary: "s".repeat(MAX_REVIEW_SUMMARY_CHARS + 1),
+            ..prompt.clone()
+        };
+        assert_eq!(bad_summary.validate().unwrap_err().field, "display_summary");
+
+        let bad_expiry = ReviewPromptDescriptor {
+            expires_in_ms: 0,
+            ..prompt
+        };
+        assert_eq!(bad_expiry.validate().unwrap_err().field, "expires_in_ms");
+
+        let decision = ReviewDecisionInput {
+            review_id: "rev-0001".to_owned(),
+            decision: ReviewDecision::Confirm,
+        };
+        assert!(decision.validate().is_ok());
+        let encoded_decision = serde_json::to_value(&decision).unwrap();
+        assert_eq!(encoded_decision["decision"], json!("confirm"));
+        assert_eq!(
+            serde_json::from_value::<ReviewDecisionInput>(encoded_decision).unwrap(),
+            decision
+        );
+
+        assert!(serde_json::from_value::<ReviewDecisionInput>(json!({
+            "review_id": "rev-0001",
+            "decision": "reject",
+            "unexpected": 1
+        }))
+        .is_err());
+        let empty_decision_id = ReviewDecisionInput {
+            review_id: "  ".to_owned(),
+            decision: ReviewDecision::Reject,
+        };
+        assert_eq!(
+            empty_decision_id.validate().unwrap_err().field,
+            "review_id"
+        );
+
+        // schemars 1.2.1 root schema generation succeeds for all new guardrail types.
+        assert!(serde_json::to_value(
+            schema_settings()
+                .into_generator()
+                .into_root_schema_for::<ActionRiskPolicyConfig>()
+        )
+        .is_ok());
+        assert!(serde_json::to_value(
+            schema_settings()
+                .into_generator()
+                .into_root_schema_for::<ReviewPromptDescriptor>()
+        )
+        .is_ok());
+        assert!(serde_json::to_value(
+            schema_settings()
+                .into_generator()
+                .into_root_schema_for::<ReviewDecisionInput>()
+        )
+        .is_ok());
     }
 }

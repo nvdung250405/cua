@@ -48,16 +48,23 @@ fn drop_schemars_numeric_format(schema: &mut Schema) {
 }
 
 pub use copilot::{
-    normalize_kill_switch_binding, overlay_tool_schema, ActuationProfile, CopilotContractError,
-    KillSwitchBindings, OverlayAnchor, OverlayAnnotationInput, OverlayHudPlacement,
-    OverlayHudTextInput, OverlayInput, OverlayMode, OverlayOutput, OverlayShape, OverlayTone,
-    SessionArbitrationState, TakeoverReason, TakeoverTrigger, UserTakeoverConfig,
-    UserTakeoverInterrupt, DEFAULT_ANNOTATION_TTL_MS, DEFAULT_HUD_TTL_MS,
+    normalize_kill_switch_binding, overlay_tool_schema, ActionRiskPolicyConfig, ActuationProfile,
+    CopilotContractError, FailMode, GuardRiskTier, KillSwitchBindings, OverlayAnchor,
+    OverlayAnnotationInput, OverlayHudPlacement, OverlayHudTextInput, OverlayInput, OverlayMode,
+    OverlayOutput, OverlayShape, OverlayTone, ReviewDecision, ReviewDecisionInput,
+    ReviewPromptDescriptor, SensitiveProcessRule, SessionArbitrationState, TakeoverReason,
+    TakeoverTrigger, Tier2Mode, UserTakeoverConfig, UserTakeoverInterrupt,
+    DEFAULT_ANNOTATION_TTL_MS, DEFAULT_HUD_TTL_MS, DEFAULT_IRREVERSIBLE_LABEL_PATTERNS,
     DEFAULT_KILL_SWITCH_LINUX, DEFAULT_KILL_SWITCH_MACOS, DEFAULT_KILL_SWITCH_WINDOWS,
-    DEFAULT_MOUSE_THRESHOLD_PX, FORBIDDEN_WINDOWS_DEFAULT_KILL_SWITCH, MAX_ANNOTATION_TTL_MS,
-    MAX_HUD_TTL_MS, MAX_MOUSE_THRESHOLD_PX, MAX_OVERLAY_ANNOTATIONS,
-    MAX_OVERLAY_ANNOTATION_ID_CHARS, MAX_OVERLAY_HUD_TEXT_CHARS, MAX_OVERLAY_LABEL_CHARS,
-    MIN_ANNOTATION_TTL_MS, MIN_HUD_TTL_MS, MIN_MOUSE_THRESHOLD_PX,
+    DEFAULT_MOUSE_THRESHOLD_PX, DEFAULT_REVIEW_TIMEOUT_MS,
+    DEFAULT_SENSITIVE_PASSWORD_MANAGER_PATTERNS, DEFAULT_SENSITIVE_TERMINAL_PATTERNS,
+    DEFAULT_SENSITIVE_URL_PATTERNS, DEFAULT_TIER2_TIMEOUT_MS,
+    FORBIDDEN_WINDOWS_DEFAULT_KILL_SWITCH, MAX_ANNOTATION_TTL_MS, MAX_HUD_TTL_MS,
+    MAX_MOUSE_THRESHOLD_PX, MAX_OVERLAY_ANNOTATIONS, MAX_OVERLAY_ANNOTATION_ID_CHARS,
+    MAX_OVERLAY_HUD_TEXT_CHARS, MAX_OVERLAY_LABEL_CHARS, MAX_POLICY_PATTERNS,
+    MAX_POLICY_PATTERN_CHARS, MAX_REVIEW_ID_CHARS, MAX_REVIEW_SUMMARY_CHARS,
+    MAX_REVIEW_TIMEOUT_MS, MAX_TIER2_TIMEOUT_MS, MIN_ANNOTATION_TTL_MS, MIN_HUD_TTL_MS,
+    MIN_MOUSE_THRESHOLD_PX, MIN_REVIEW_TIMEOUT_MS, MIN_TIER2_TIMEOUT_MS,
 };
 pub use cursor::{
     classify_cursor_semantics, CursorAction, CursorDelivery, CursorSemantics, CursorTarget,
