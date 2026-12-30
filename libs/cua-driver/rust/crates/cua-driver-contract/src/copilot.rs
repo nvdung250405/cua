@@ -906,8 +906,10 @@ mod tests {
 
         // Empty or malformed hotkeys and out-of-range thresholds fail.
         for bad_px in [0, MAX_MOUSE_THRESHOLD_PX + 1] {
-            let mut bad = UserTakeoverConfig::default();
-            bad.mouse_threshold_px = bad_px;
+            let bad = UserTakeoverConfig {
+                mouse_threshold_px: bad_px,
+                ..UserTakeoverConfig::default()
+            };
             assert_eq!(bad.validate().unwrap_err().field, "mouse_threshold_px");
         }
         let mut blank_mac = UserTakeoverConfig::default();
