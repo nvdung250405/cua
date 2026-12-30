@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub mod compatibility;
+pub mod copilot;
 pub mod cursor;
 mod cursor_tools;
 mod desktop;
@@ -46,6 +47,18 @@ fn drop_schemars_numeric_format(schema: &mut Schema) {
     }
 }
 
+pub use copilot::{
+    normalize_kill_switch_binding, overlay_tool_schema, ActuationProfile, CopilotContractError,
+    KillSwitchBindings, OverlayAnchor, OverlayAnnotationInput, OverlayHudPlacement,
+    OverlayHudTextInput, OverlayInput, OverlayMode, OverlayOutput, OverlayShape, OverlayTone,
+    SessionArbitrationState, TakeoverReason, TakeoverTrigger, UserTakeoverConfig,
+    UserTakeoverInterrupt, DEFAULT_ANNOTATION_TTL_MS, DEFAULT_HUD_TTL_MS,
+    DEFAULT_KILL_SWITCH_LINUX, DEFAULT_KILL_SWITCH_MACOS, DEFAULT_KILL_SWITCH_WINDOWS,
+    DEFAULT_MOUSE_THRESHOLD_PX, FORBIDDEN_WINDOWS_DEFAULT_KILL_SWITCH, MAX_ANNOTATION_TTL_MS,
+    MAX_HUD_TTL_MS, MAX_MOUSE_THRESHOLD_PX, MAX_OVERLAY_ANNOTATIONS,
+    MAX_OVERLAY_ANNOTATION_ID_CHARS, MAX_OVERLAY_HUD_TEXT_CHARS, MAX_OVERLAY_LABEL_CHARS,
+    MIN_ANNOTATION_TTL_MS, MIN_HUD_TTL_MS, MIN_MOUSE_THRESHOLD_PX,
+};
 pub use cursor::{
     classify_cursor_semantics, CursorAction, CursorDelivery, CursorSemantics, CursorTarget,
 };
