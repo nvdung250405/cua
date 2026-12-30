@@ -511,9 +511,10 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
         }
         replies
     };
-    let (_, replies) = tokio::time::timeout(Duration::from_secs(5), tokio::join!(actor, client))
-        .await
-        .expect("guide-mode test timed out");
+    let (_, replies) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+            .await
+            .expect("guide-mode test timed out");
 
     let by_id = |id: u64| -> &Value {
         replies
@@ -696,7 +697,7 @@ async fn user_takeover_pauses_turn_emits_interrupt_and_keeps_session_alive() {
         assert!(input.receive().await.unwrap().is_none());
     };
 
-    tokio::time::timeout(Duration::from_secs(5), tokio::join!(actor, client))
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
         .await
         .expect("user_takeover test timed out");
     assert!(!matches!(live.state, super::super::State::Stopped));

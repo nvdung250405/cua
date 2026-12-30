@@ -684,9 +684,9 @@ impl Live {
 
     fn apply_overlay(&mut self, input: OverlayInput, log: &mut Journal) {
         let empty = BTreeMap::new();
-        let (pin_window, element_frames) = match self.ready() {
-            Some((view, _)) => (Some(view.window), &view.element_frames),
-            None => (None, &empty),
+        let (pin_window, element_frames) = match &self.state {
+            State::Ready(ready) => (Some(ready.0.window), &ready.0.element_frames),
+            _ => (None, &empty),
         };
         match overlay::apply(
             &cursor_overlay::OVERLAY,
