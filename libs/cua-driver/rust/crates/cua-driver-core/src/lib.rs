@@ -148,6 +148,7 @@ pub mod tool_schema;
 pub mod typed_text;
 pub mod ui_tree_revision;
 pub mod user_activity;
+pub mod user_takeover;
 pub mod walk_budget;
 pub mod walk_defaults;
 pub mod window_inspection;

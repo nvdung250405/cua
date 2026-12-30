@@ -26,6 +26,7 @@ mod hover;
 pub mod interactive;
 mod mpx_keyboard;
 mod mpx_owner;
+pub mod takeover_hook;
 mod xtest_drag;
 
 pub use xtest_drag::gtk3_drag_available;
@@ -247,10 +248,31 @@ struct Mpx {
 
 type MpxGuard = std::sync::MutexGuard<'static, Mpx>;
 
+static MPX_POOL: LazyLock<Mutex<Mpx>> = LazyLock::new(Default::default);
+
 fn mpx() -> MpxGuard {
-    static POOL: LazyLock<Mutex<Mpx>> = LazyLock::new(Default::default);
-    POOL.lock()
+    MPX_POOL
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Non-blocking snapshot of all XInput2 master and slave device IDs currently
+/// owned by Cua Driver's MPX pool, used by [`takeover_hook`] to ignore agent
+/// events without ever blocking on [`MPX_POOL`].
+pub(super) fn try_snapshot_agent_device_ids() -> Option<Vec<i32>> {
+    let pool = MPX_POOL.try_lock().ok()?;
+    let mut ids = Vec::with_capacity(pool.masters.len() * 4);
+    for master in pool.masters.values() {
+        ids.push(master.ids.pointer_id);
+        ids.push(master.ids.keyboard_id);
+        if let Some(pointer) = &master.pointer {
+            ids.push(pointer.slave_id);
+        }
+        if let Some(keyboard) = &master.keyboard {
+            ids.push(keyboard.slave_id);
+        }
+    }
+    Some(ids)
 }
 
 /// A session's master pair is released after this much inactivity;

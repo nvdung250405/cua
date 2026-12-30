@@ -17,6 +17,14 @@ pub(crate) mod inject;
 pub(crate) mod keyboard;
 pub(crate) mod menu_shortcut;
 pub mod mouse;
+pub mod takeover_hook;
+
+/// Marker stamped into `MOUSEINPUT.dwExtraInfo` and `KEYBDINPUT.dwExtraInfo`
+/// for every `SendInput` event synthesized by Cua Driver (`"CUA1"`).
+///
+/// The low-level Windows takeover hook ignores events carrying this marker so
+/// agent actuation never triggers `user_takeover`.
+pub const AGENT_INPUT_EXTRA_INFO: usize = 0x4355_4131;
 
 pub(crate) use inject::{
     point_in_window_bounds, point_on_virtual_desktop, window_is_iconic, NoActivateGuard,

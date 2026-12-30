@@ -744,7 +744,7 @@ impl Drop for HeldKeys {
     }
 }
 
-fn mouse_input((dx, dy): (i32, i32), data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+pub(super) fn mouse_input((dx, dy): (i32, i32), data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -754,7 +754,7 @@ fn mouse_input((dx, dy): (i32, i32), data: i32, flags: MOUSE_EVENT_FLAGS) -> INP
                 mouseData: data as u32,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::AGENT_INPUT_EXTRA_INFO,
             },
         },
     }

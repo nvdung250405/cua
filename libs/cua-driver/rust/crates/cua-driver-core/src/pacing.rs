@@ -383,6 +383,56 @@ pub fn report_window(direct: Duration) -> Duration {
     current().report_window(direct)
 }
 
+/// Resolved pointer/keyboard pacing for a copilot
+/// [`cua_driver_contract::ActuationProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActuationTimings {
+    pub mouse_primer: Duration,
+    pub click_gap: Duration,
+    pub key_gap: Duration,
+    pub glide_enabled: bool,
+}
+
+/// Resolve input timings for `profile` given the host's
+/// [`crate::user_takeover::TakeoverHookCapability`].
+///
+/// Refuses [`cua_driver_contract::ActuationProfile::Fast`] when no global
+/// takeover hook is available (for example Wayland without a global input
+/// capture portal — QAS-6).
+pub fn actuation_timings(
+    profile: cua_driver_contract::ActuationProfile,
+    hook: crate::user_takeover::TakeoverHookCapability,
+) -> Result<ActuationTimings, &'static str> {
+    use crate::user_takeover::TakeoverHookCapability;
+    use cua_driver_contract::ActuationProfile;
+
+    match profile {
+        ActuationProfile::Slow => Ok(ActuationTimings {
+            mouse_primer: DEFAULT_MOUSE_PRIMER.saturating_mul(2),
+            click_gap: DEFAULT_CLICK_GAP.saturating_mul(2),
+            key_gap: DEFAULT_KEY_GAP.saturating_mul(2),
+            glide_enabled: true,
+        }),
+        ActuationProfile::Balanced => Ok(ActuationTimings {
+            mouse_primer: DEFAULT_MOUSE_PRIMER,
+            click_gap: DEFAULT_CLICK_GAP,
+            key_gap: DEFAULT_KEY_GAP,
+            glide_enabled: true,
+        }),
+        ActuationProfile::Fast => {
+            if matches!(hook, TakeoverHookCapability::Unavailable { .. }) {
+                return Err("fast_profile_requires_takeover_hook");
+            }
+            Ok(ActuationTimings {
+                mouse_primer: MIN_MOUSE_GAP,
+                click_gap: MIN_MOUSE_GAP,
+                key_gap: DEFAULT_KEY_GAP,
+                glide_enabled: false,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +812,42 @@ mod tests {
         });
         assert!(missed.is_none() && started.elapsed() >= ms(20));
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn actuation_profile_timings_refuse_fast_without_takeover_hook() {
+        use crate::user_takeover::TakeoverHookCapability;
+        use cua_driver_contract::ActuationProfile;
+
+        let event_driven = TakeoverHookCapability::EventDriven;
+        let polling = TakeoverHookCapability::PollingFallback { interval_ms: 10 };
+        let unavailable = TakeoverHookCapability::Unavailable {
+            reason: "wayland_no_global_input_hook",
+        };
+
+        let slow = actuation_timings(ActuationProfile::Slow, unavailable).unwrap();
+        assert!(slow.glide_enabled);
+        assert_eq!(slow.mouse_primer, DEFAULT_MOUSE_PRIMER * 2);
+        assert_eq!(slow.click_gap, DEFAULT_CLICK_GAP * 2);
+        assert_eq!(slow.key_gap, DEFAULT_KEY_GAP * 2);
+
+        let balanced = actuation_timings(ActuationProfile::Balanced, unavailable).unwrap();
+        assert!(balanced.glide_enabled);
+        assert_eq!(balanced.mouse_primer, DEFAULT_MOUSE_PRIMER);
+        assert_eq!(balanced.click_gap, DEFAULT_CLICK_GAP);
+        assert_eq!(balanced.key_gap, DEFAULT_KEY_GAP);
+
+        for cap in [event_driven, polling] {
+            let fast = actuation_timings(ActuationProfile::Fast, cap).unwrap();
+            assert!(!fast.glide_enabled);
+            assert_eq!(fast.mouse_primer, MIN_MOUSE_GAP);
+            assert_eq!(fast.click_gap, MIN_MOUSE_GAP);
+            assert_eq!(fast.key_gap, DEFAULT_KEY_GAP);
+        }
+
+        assert_eq!(
+            actuation_timings(ActuationProfile::Fast, unavailable),
+            Err("fast_profile_requires_takeover_hook")
+        );
     }
 }

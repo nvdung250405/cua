@@ -1176,7 +1176,7 @@ impl Drop for InputQueueAttachment {
     }
 }
 
-fn sentinel_key_input(up: bool) -> INPUT {
+pub(super) fn sentinel_key_input(up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -1189,7 +1189,7 @@ fn sentinel_key_input(up: bool) -> INPUT {
                     KEYBD_EVENT_FLAGS(0)
                 },
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::AGENT_INPUT_EXTRA_INFO,
             },
         },
     }
@@ -1276,7 +1276,7 @@ fn foreground_events(
 /// Build a single Unicode keyboard INPUT struct for one UTF-16 code unit,
 /// either down (`up = false`) or up (`up = true`). Used by
 /// [`send_text`].
-fn unicode_key_input(unit: u16, up: bool) -> INPUT {
+pub(super) fn unicode_key_input(unit: u16, up: bool) -> INPUT {
     let mut flags = KEYEVENTF_UNICODE;
     if up {
         flags |= KEYEVENTF_KEYUP;
@@ -1289,7 +1289,7 @@ fn unicode_key_input(unit: u16, up: bool) -> INPUT {
                 wScan: unit,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::AGENT_INPUT_EXTRA_INFO,
             },
         },
     }
@@ -1303,7 +1303,7 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     scanned_key_input(vk, scan, up)
 }
 
-fn scanned_key_input(vk: VIRTUAL_KEY, scan: u32, up: bool) -> INPUT {
+pub(super) fn scanned_key_input(vk: VIRTUAL_KEY, scan: u32, up: bool) -> INPUT {
     let scan = scan as u16;
     let mut flags: KEYBD_EVENT_FLAGS = KEYBD_EVENT_FLAGS(0);
     // Scancode is more reliable than VK for some apps. EXTENDEDKEY flag
@@ -1325,7 +1325,7 @@ fn scanned_key_input(vk: VIRTUAL_KEY, scan: u32, up: bool) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::AGENT_INPUT_EXTRA_INFO,
             },
         },
     }

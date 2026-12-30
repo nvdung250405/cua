@@ -24,6 +24,7 @@ pub mod pointer_toolkit;
 pub mod skylight;
 pub(crate) mod source;
 pub(crate) mod strict_timer;
+pub mod takeover_hook;
 
 pub use interactive::{
     GesturePhase, InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputConfig,
