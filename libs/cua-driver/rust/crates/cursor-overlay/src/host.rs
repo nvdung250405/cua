@@ -18,6 +18,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use cua_driver_contract::OverlayHudPlacement;
 use cua_driver_core::agent_cursor::{
     overlay_suppressed, OverlayHostState, OverlayHostTracker, OverlayUnavailableReason,
     DEFAULT_OVERLAY_STARTUP_TIMEOUT,
@@ -25,7 +26,14 @@ use cua_driver_core::agent_cursor::{
 use cua_driver_core::cursor_events::{install_cursor_event_sink, CursorEvent};
 use cua_driver_core::session;
 
-use crate::raster::{rasterize, sane_scale, session_fill, Look, Pose, Raster, Tile};
+use crate::annotations::{
+    is_valid_rect, AnnotationSprite, HudSprite, OverlayAnnotations, ResolvedAnnotation,
+    ResolvedHudText,
+};
+use crate::raster::{
+    rasterize, rasterize_annotation, rasterize_hud_text, sane_scale, session_fill, tone_rgb,
+    AnnotationLook, HudTextLook, Look, Pose, Raster, Tile,
+};
 use crate::settings::{self, BadgeMode};
 use crate::state::{Activity, CursorState, Cursors};
 use crate::{CursorConfig, OverlayCommand, SessionKey};
@@ -142,6 +150,7 @@ enum Control {
 struct Model {
     config: CursorConfig,
     cursors: Cursors,
+    annotations: OverlayAnnotations,
     /// The time the cursors were last stepped to.
     at: Instant,
 }
@@ -152,6 +161,80 @@ impl Model {
         let elapsed = now.saturating_duration_since(self.at);
         self.at = now;
         self.cursors.step(elapsed.as_secs_f64())
+    }
+}
+
+/// Lock-free reader / serialized writer snapshot of one optional desktop rect
+/// `[x, y, width, height]`.
+///
+/// Readers (`load`) use pure atomics and never touch any mutex, so low-level
+/// OS input hooks can check HUD hit bounds in sub-microsecond time without
+/// lock contention.
+struct AtomicRectSlot {
+    /// Even = consistent snapshot, odd = write in progress.
+    seq: AtomicU64,
+    active: AtomicBool,
+    bits: [AtomicU64; 4],
+    writer: Mutex<()>,
+}
+
+impl AtomicRectSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            bits: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            writer: Mutex::new(()),
+        }
+    }
+
+    fn store(&self, rect: Option<[f64; 4]>) {
+        let _guard = lock(&self.writer);
+        let valid = rect.filter(|r| is_valid_rect(*r));
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        if let Some([x, y, w, h]) = valid {
+            self.bits[0].store(x.to_bits(), Ordering::Relaxed);
+            self.bits[1].store(y.to_bits(), Ordering::Relaxed);
+            self.bits[2].store(w.to_bits(), Ordering::Relaxed);
+            self.bits[3].store(h.to_bits(), Ordering::Relaxed);
+            self.active.store(true, Ordering::Relaxed);
+        } else {
+            self.active.store(false, Ordering::Relaxed);
+        }
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    fn load(&self) -> Option<[f64; 4]> {
+        for _ in 0..8 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let active = self.active.load(Ordering::Relaxed);
+            let rect = if active {
+                Some([
+                    f64::from_bits(self.bits[0].load(Ordering::Relaxed)),
+                    f64::from_bits(self.bits[1].load(Ordering::Relaxed)),
+                    f64::from_bits(self.bits[2].load(Ordering::Relaxed)),
+                    f64::from_bits(self.bits[3].load(Ordering::Relaxed)),
+                ])
+            } else {
+                None
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return rect;
+            }
+            std::hint::spin_loop();
+        }
+        None
     }
 }
 
@@ -168,6 +251,10 @@ pub struct OverlayHost {
     windows: Mutex<Vec<u64>>,
     shown: AtomicBool,
     frames: AtomicU64,
+    /// Bounds of the active HUD banner painted by `HostThread`.
+    hud_banner_rect: AtomicRectSlot,
+    /// Bounds of an active `ReviewPause` HUD (takes precedence over `hud_banner_rect`).
+    review_hud_rect: AtomicRectSlot,
     /// The host thread waits with no frame due.
     #[cfg(test)]
     parked: AtomicBool,
@@ -208,6 +295,8 @@ impl OverlayHost {
             windows: Mutex::new(Vec::new()),
             shown: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            hud_banner_rect: AtomicRectSlot::new(),
+            review_hud_rect: AtomicRectSlot::new(),
             #[cfg(test)]
             parked: AtomicBool::new(false),
         }
@@ -219,6 +308,7 @@ impl OverlayHost {
         if model.is_none() {
             *model = Some(Model {
                 cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
+                annotations: OverlayAnnotations::new(),
                 config,
                 at: Instant::now(),
             });
@@ -265,6 +355,7 @@ impl OverlayHost {
     pub fn unavailable(&self, reason: OverlayUnavailableReason) {
         self.state.mark_unavailable(reason);
         self.shown.store(false, Ordering::Release);
+        self.hud_banner_rect.store(None);
         lock(&self.windows).clear();
     }
 
@@ -321,14 +412,95 @@ impl OverlayHost {
             .ok_or(OverlayUnavailableReason::RendererStopped)
     }
 
-    /// Drop an ended session's cursor, and nobody else's.
+    /// Drop an ended session's cursor, annotations, and HUD, and nobody else's.
     pub fn remove(&self, key: &str) {
-        let removed = lock(&self.model)
-            .as_mut()
-            .is_some_and(|model| model.cursors.remove(key));
+        let removed = lock(&self.model).as_mut().is_some_and(|model| {
+            let cursor_removed = model.cursors.remove(key);
+            let overlay_removed = model.annotations.remove_session(key);
+            cursor_removed || overlay_removed
+        });
         if removed {
             self.wake();
         }
+    }
+
+    /// Replace `session`'s active visual annotations. Returns whether the
+    /// overlay accepted the update.
+    pub fn set_annotations(&self, session: &str, items: Vec<ResolvedAnnotation>) -> bool {
+        let stopped = matches!(self.state.state(), OverlayHostState::Unavailable(_));
+        if stopped || session.is_empty() || session::is_session_ended(session) {
+            return false;
+        }
+        {
+            let mut model = lock(&self.model);
+            let Some(model) = model.as_mut().filter(|model| model.config.enabled) else {
+                return false;
+            };
+            model
+                .annotations
+                .set_annotations(session, items, Instant::now());
+        }
+        self.wake();
+        true
+    }
+
+    /// Show or replace `session`'s click-through HUD banner. Returns whether
+    /// the overlay accepted the update.
+    pub fn set_hud_text(&self, session: &str, hud: ResolvedHudText) -> bool {
+        let stopped = matches!(self.state.state(), OverlayHostState::Unavailable(_));
+        if stopped || session.is_empty() || session::is_session_ended(session) {
+            return false;
+        }
+        {
+            let mut model = lock(&self.model);
+            let Some(model) = model.as_mut().filter(|model| model.config.enabled) else {
+                return false;
+            };
+            model
+                .annotations
+                .set_hud_text(session, hud, Instant::now());
+        }
+        self.wake();
+        true
+    }
+
+    /// Clear all annotations and any HUD banner owned by `session`.
+    pub fn clear_annotations(&self, session: &str) {
+        let removed = lock(&self.model)
+            .as_mut()
+            .is_some_and(|model| model.annotations.clear_session(session));
+        if removed {
+            self.wake();
+        }
+    }
+
+    /// Number of active annotations and whether a HUD banner is currently
+    /// active for `session`.
+    pub fn annotation_counts(&self, session: &str) -> (usize, bool) {
+        let now = Instant::now();
+        lock(&self.model).as_ref().map_or((0, false), |model| {
+            (
+                model.annotations.active_annotation_count(session, now),
+                model.annotations.has_active_hud(session, now),
+            )
+        })
+    }
+
+    /// Lock-free desktop bounds `[x, y, width, height]` of the active HUD
+    /// window (`ReviewPause` HUD takes priority over the `hud_text` banner).
+    ///
+    /// Safe to call directly from low-level OS input hooks (`WP-1.3`).
+    pub fn active_hud_rect(&self) -> Option<[f64; 4]> {
+        self.review_hud_rect
+            .load()
+            .or_else(|| self.hud_banner_rect.load())
+    }
+
+    /// Publish or clear the desktop bounds of the `ReviewPause` confirmation
+    /// HUD so HUD-Aware Arbitration can exempt clicks inside it without
+    /// acquiring any lock on the input-hook hot path.
+    pub fn set_review_hud_rect(&self, rect: Option<[f64; 4]>) {
+        self.review_hud_rect.store(rect);
     }
 
     /// Repaint and restack now, such as after another window was raised.
@@ -468,6 +640,22 @@ struct Cached {
     serial: u64,
 }
 
+/// An annotation's last raster, reused while its look stays the same.
+struct AnnotationCached {
+    look: AnnotationLook,
+    raster: Raster,
+    pixels: Arc<Vec<u8>>,
+    serial: u64,
+}
+
+/// A HUD banner's last raster, reused while its look stays the same.
+struct HudCached {
+    look: HudTextLook,
+    raster: Raster,
+    pixels: Arc<Vec<u8>>,
+    serial: u64,
+}
+
 /// What to draw for one session, copied out of the model.
 struct Sprite {
     session: SessionKey,
@@ -485,6 +673,8 @@ struct HostThread {
     surface: Option<Box<dyn OverlaySurface>>,
     displays: Vec<Display>,
     cache: HashMap<SessionKey, Cached>,
+    ann_cache: HashMap<SessionKey, AnnotationCached>,
+    hud_cache: HashMap<SessionKey, HudCached>,
     serial: u64,
     shown: Vec<Tile>,
     concealed: bool,
@@ -503,6 +693,8 @@ impl HostThread {
             surface: None,
             displays: Vec::new(),
             cache: HashMap::new(),
+            ann_cache: HashMap::new(),
+            hud_cache: HashMap::new(),
             serial: 0,
             shown: Vec::new(),
             concealed: false,
@@ -554,6 +746,7 @@ impl HostThread {
             }
             Control::Conceal(reply) => {
                 self.concealed = true;
+                self.host.hud_banner_rect.store(None);
                 let shown = self.shown.clone();
                 let hidden = self.present(Vec::new());
                 let _ = reply.send(match hidden {
@@ -593,15 +786,25 @@ impl HostThread {
         {
             return Ok(Some(due - started));
         }
-        let (activity, next_fade, sprites) = {
+        let (activity, next_fade, next_expiry, sprites, ann_sprites, hud_sprites) = {
             let mut model = lock(&self.host.model);
             let Some(model) = model.as_mut() else {
                 return Ok(None);
             };
+            let activity = model.step();
+            let _pruned = model.annotations.prune_expired(started);
+            let next_fade = model.cursors.next_fade();
+            let next_expiry = model.annotations.next_expiry(started);
+            let sprites = sprites(&model.cursors);
+            let ann_sprites = model.annotations.visible_annotations(started);
+            let hud_sprites = model.annotations.visible_huds(started);
             (
-                model.step(),
-                model.cursors.next_fade(),
-                sprites(&model.cursors),
+                activity,
+                next_fade,
+                next_expiry,
+                sprites,
+                ann_sprites,
+                hud_sprites,
             )
         };
         if std::mem::take(&mut self.commanded) {
@@ -611,11 +814,15 @@ impl HostThread {
                 self.displays.clear();
             }
         }
-        let tiles = if sprites.is_empty() {
-            Vec::new()
+        let has_content = !sprites.is_empty() || !ann_sprites.is_empty() || !hud_sprites.is_empty();
+        let (tiles, hud_rect) = if !has_content {
+            self.ann_cache.clear();
+            self.hud_cache.clear();
+            (Vec::new(), None)
         } else {
-            self.tiles(sprites)?
+            self.build_tiles(sprites, ann_sprites, hud_sprites)?
         };
+        self.host.hud_banner_rect.store(hud_rect);
         let showing = !tiles.is_empty();
         self.present(tiles)?;
         self.painted = Some(started);
@@ -624,11 +831,20 @@ impl HostThread {
             return Ok(Some(FRAME.saturating_sub(started.elapsed())));
         }
         let fade = next_fade.map(Duration::from_secs_f64);
+        let expiry = next_expiry.map(|d| d.saturating_sub(started.elapsed()));
+        let next_deadline = match (fade, expiry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if showing && self.restacks > 0 {
             self.restacks -= 1;
-            return Ok(Some(fade.map_or(RESTACK_AFTER, |at| at.min(RESTACK_AFTER))));
+            return Ok(Some(
+                next_deadline.map_or(RESTACK_AFTER, |at| at.min(RESTACK_AFTER)),
+            ));
         }
-        Ok(fade)
+        Ok(next_deadline)
     }
 
     /// Give the surface a frame, reopening a lost one once.
@@ -654,7 +870,7 @@ impl HostThread {
         Ok(())
     }
 
-    fn tiles(&mut self, sprites: Vec<Sprite>) -> Result<Vec<Tile>, OverlayUnavailableReason> {
+    fn sync_displays_if_needed(&mut self) -> Result<(), OverlayUnavailableReason> {
         if self.displays.is_empty() {
             self.synced = Some(Instant::now());
             self.displays = match self.surface()?.sync_displays() {
@@ -668,17 +884,216 @@ impl HostThread {
                 }
             };
         }
-        let mut cache = std::mem::take(&mut self.cache);
-        let tiles = sprites
-            .into_iter()
-            .filter_map(|sprite| {
+        Ok(())
+    }
+
+    fn build_tiles(
+        &mut self,
+        sprites: Vec<Sprite>,
+        ann_sprites: Vec<AnnotationSprite>,
+        hud_sprites: Vec<HudSprite>,
+    ) -> Result<(Vec<Tile>, Option<[f64; 4]>), OverlayUnavailableReason> {
+        self.sync_displays_if_needed()?;
+        let mut tiles = Vec::with_capacity(sprites.len() + ann_sprites.len() + hud_sprites.len());
+
+        if !sprites.is_empty() {
+            let mut cache = std::mem::take(&mut self.cache);
+            for sprite in sprites {
                 let cached = cache.remove(&sprite.session);
-                let (tile, cached) = self.tile(sprite, cached)?;
-                self.cache.insert(tile.session.clone(), cached);
-                Some(tile)
-            })
-            .collect();
-        Ok(tiles)
+                if let Some((tile, cached)) = self.tile(sprite, cached) {
+                    self.cache.insert(tile.session.clone(), cached);
+                    tiles.push(tile);
+                }
+            }
+        }
+
+        if ann_sprites.is_empty() {
+            self.ann_cache.clear();
+        } else {
+            let mut ann_cache = std::mem::take(&mut self.ann_cache);
+            for sprite in ann_sprites {
+                let cached = ann_cache.remove(&sprite.tile_key);
+                if let Some((tile, cached)) = self.annotation_tile(sprite, cached) {
+                    self.ann_cache.insert(tile.session.clone(), cached);
+                    tiles.push(tile);
+                }
+            }
+        }
+
+        let mut active_hud_rect = None;
+        if hud_sprites.is_empty() {
+            self.hud_cache.clear();
+        } else {
+            let mut hud_cache = std::mem::take(&mut self.hud_cache);
+            for sprite in hud_sprites {
+                let cached = hud_cache.remove(&sprite.tile_key);
+                if let Some((tile, cached, rect)) = self.hud_tile(sprite, cached) {
+                    self.hud_cache.insert(tile.session.clone(), cached);
+                    active_hud_rect = Some(rect);
+                    tiles.push(tile);
+                }
+            }
+        }
+
+        Ok((tiles, active_hud_rect))
+    }
+
+    fn annotation_tile(
+        &mut self,
+        sprite: AnnotationSprite,
+        cached: Option<AnnotationCached>,
+    ) -> Option<(Tile, AnnotationCached)> {
+        let [rx, ry, rw, rh] = sprite.rect;
+        let center = (rx + rw / 2.0, ry + rh / 2.0);
+        let display = *self
+            .displays
+            .iter()
+            .min_by(|a, b| a.distance(center).total_cmp(&b.distance(center)))?;
+        let art_scale = sane_scale(display.scale) as f32;
+        let ppu = sane_scale(display.pixels_per_unit);
+        let logical_w = ((rw * ppu) / f64::from(art_scale)).round().max(1.0) as u32;
+        let logical_h = ((rh * ppu) / f64::from(art_scale)).round().max(1.0) as u32;
+        let look = AnnotationLook {
+            shape: sprite.shape,
+            tone: sprite.tone,
+            width: logical_w,
+            height: logical_h,
+            label: sprite.label.clone(),
+            scale: art_scale,
+        };
+        let cached = match cached.filter(|cached| cached.look == look) {
+            Some(cached) => cached,
+            None => {
+                let mut raster = rasterize_annotation(&look);
+                self.serial += 1;
+                AnnotationCached {
+                    pixels: Arc::new(std::mem::take(&mut raster.pixels)),
+                    look,
+                    raster,
+                    serial: self.serial,
+                }
+            }
+        };
+        let place = |at: f64, hotspot: i32| ((at * ppu).round() - f64::from(hotspot)) / ppu;
+        let tile = Tile {
+            x: place(rx, cached.raster.hotspot.0),
+            y: place(ry, cached.raster.hotspot.1),
+            width: cached.raster.width,
+            height: cached.raster.height,
+            scale: ppu,
+            pixels: cached.pixels.clone(),
+            serial: cached.serial,
+            session: sprite.tile_key,
+            pin: sprite.pin,
+            pose: Pose {
+                at: center,
+                target: center,
+                fill: tone_rgb(sprite.tone),
+                label: sprite.label,
+                clicks: 0,
+                acted: 0,
+            },
+        };
+        let on_screen = self.displays.iter().any(|display| display.shows(&tile));
+        on_screen.then_some((tile, cached))
+    }
+
+    fn hud_tile(
+        &mut self,
+        sprite: HudSprite,
+        cached: Option<HudCached>,
+    ) -> Option<(Tile, HudCached, [f64; 4])> {
+        let display = match sprite.target_rect {
+            Some([tx, ty, tw, th]) => {
+                let center = (tx + tw / 2.0, ty + th / 2.0);
+                *self
+                    .displays
+                    .iter()
+                    .min_by(|a, b| a.distance(center).total_cmp(&b.distance(center)))?
+            }
+            None => *self.displays.first()?,
+        };
+        let art_scale = sane_scale(display.scale) as f32;
+        let ppu = sane_scale(display.pixels_per_unit);
+        let max_width = (((display.width * 0.6).clamp(240.0, 560.0) * ppu) / f64::from(art_scale))
+            .round()
+            .clamp(160.0, 640.0) as u32;
+        let look = HudTextLook {
+            text: sprite.text.clone(),
+            max_width,
+            scale: art_scale,
+        };
+        let cached = match cached.filter(|cached| cached.look == look) {
+            Some(cached) => cached,
+            None => {
+                let mut raster = rasterize_hud_text(&look);
+                self.serial += 1;
+                HudCached {
+                    pixels: Arc::new(std::mem::take(&mut raster.pixels)),
+                    look,
+                    raster,
+                    serial: self.serial,
+                }
+            }
+        };
+        let tile_w = f64::from(cached.raster.width) / ppu;
+        let tile_h = f64::from(cached.raster.height) / ppu;
+        let margin = 16.0 * (f64::from(art_scale) / ppu);
+        let gap = 10.0 * (f64::from(art_scale) / ppu);
+
+        let (raw_x, raw_y) = match sprite.placement {
+            OverlayHudPlacement::TopCenter => (
+                display.x + (display.width - tile_w) / 2.0,
+                display.y + margin,
+            ),
+            OverlayHudPlacement::BottomCenter => (
+                display.x + (display.width - tile_w) / 2.0,
+                display.y + display.height - tile_h - margin,
+            ),
+            OverlayHudPlacement::NearTarget => {
+                if let Some([tx, ty, tw, th]) = sprite.target_rect {
+                    let centered_x = tx + (tw - tile_w) / 2.0;
+                    let above_y = ty - tile_h - gap;
+                    let target_y = if above_y >= display.y + margin {
+                        above_y
+                    } else {
+                        ty + th + gap
+                    };
+                    (centered_x, target_y)
+                } else {
+                    (
+                        display.x + (display.width - tile_w) / 2.0,
+                        display.y + margin,
+                    )
+                }
+            }
+        };
+
+        let x = (clamp_axis(raw_x, display.x, display.width, tile_w, margin) * ppu).round() / ppu;
+        let y = (clamp_axis(raw_y, display.y, display.height, tile_h, margin) * ppu).round() / ppu;
+        let center = (x + tile_w / 2.0, y + tile_h / 2.0);
+
+        let tile = Tile {
+            x,
+            y,
+            width: cached.raster.width,
+            height: cached.raster.height,
+            scale: ppu,
+            pixels: cached.pixels.clone(),
+            serial: cached.serial,
+            session: sprite.tile_key,
+            pin: None,
+            pose: Pose {
+                at: center,
+                target: center,
+                fill: [15, 23, 42],
+                label: Some(sprite.text),
+                clicks: 0,
+                acted: 0,
+            },
+        };
+        let on_screen = self.displays.iter().any(|display| display.shows(&tile));
+        on_screen.then_some((tile, cached, [x, y, tile_w, tile_h]))
     }
 
     fn tile(&mut self, sprite: Sprite, cached: Option<Cached>) -> Option<(Tile, Cached)> {
@@ -724,6 +1139,14 @@ impl HostThread {
         };
         let on_screen = self.displays.iter().any(|display| display.shows(&tile));
         on_screen.then_some((tile, cached))
+    }
+}
+
+fn clamp_axis(pos: f64, origin: f64, span: f64, size: f64, margin: f64) -> f64 {
+    if size + 2.0 * margin <= span {
+        pos.clamp(origin + margin, origin + span - size - margin)
+    } else {
+        origin + (span - size) / 2.0
     }
 }
 
@@ -829,6 +1252,7 @@ mod tests {
         let host: &'static OverlayHost = Box::leak(Box::default());
         *lock(&host.model) = Some(Model {
             cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
+            annotations: OverlayAnnotations::new(),
             config,
             at: Instant::now(),
         });
@@ -1133,5 +1557,240 @@ mod tests {
         });
         assert_eq!(ready.await, Ok(()));
         assert_eq!(opened.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn annotations_and_hud_present_without_cursor_and_preserve_serial() {
+        use crate::annotations::{annotation_tile_key, hud_tile_key};
+        use cua_driver_contract::{OverlayShape, OverlayTone};
+
+        let (host, screen) = running(CursorConfig::default());
+        let ann = ResolvedAnnotation {
+            id: "save-btn".to_owned(),
+            shape: OverlayShape::Box,
+            rect: [120.0, 140.0, 96.0, 36.0],
+            label: Some("Save".to_owned()),
+            tone: OverlayTone::Focus,
+            ttl: Duration::from_secs(5),
+            pin: None,
+        };
+        let hud = ResolvedHudText {
+            text: "Guide mode: click Save".to_owned(),
+            placement: OverlayHudPlacement::TopCenter,
+            ttl: Duration::from_secs(5),
+            target_rect: None,
+        };
+
+        assert!(host.set_annotations("s1", vec![ann.clone()]));
+        assert!(host.set_hud_text("s1", hud.clone()));
+        let tiles = screen.settled();
+        let ann_key = annotation_tile_key("s1", "save-btn");
+        let hud_key = hud_tile_key("s1");
+        assert_eq!(sessions(&tiles), [ann_key.as_str(), hud_key.as_str()]);
+        assert!(host.may_show_pixels());
+        assert_eq!(host.annotation_counts("s1"), (1, true));
+
+        let ann_serial = tiles[0].serial;
+        let hud_serial = tiles[1].serial;
+
+        // Re-submitting identical visuals preserves Tile.serial so surfaces only move.
+        assert!(host.set_annotations("s1", vec![ann]));
+        assert!(host.set_hud_text("s1", hud));
+        let next_tiles = screen.settled();
+        assert_eq!(next_tiles.len(), 2);
+        assert_eq!(next_tiles[0].serial, ann_serial);
+        assert_eq!(next_tiles[1].serial, hud_serial);
+    }
+
+    #[test]
+    fn annotation_and_hud_ttl_expiry_clears_tiles_and_parks_host_thread() {
+        use cua_driver_contract::{OverlayShape, OverlayTone};
+
+        let (host, screen) = running(CursorConfig::default());
+        assert!(host.set_annotations(
+            "ttl-session",
+            vec![ResolvedAnnotation {
+                id: "hint".to_owned(),
+                shape: OverlayShape::Highlight,
+                rect: [60.0, 60.0, 120.0, 40.0],
+                label: None,
+                tone: OverlayTone::Info,
+                ttl: Duration::from_millis(250),
+                pin: None,
+            }],
+        ));
+        assert!(host.set_hud_text(
+            "ttl-session",
+            ResolvedHudText {
+                text: "Temporary hint".to_owned(),
+                placement: OverlayHudPlacement::BottomCenter,
+                ttl: Duration::from_millis(250),
+                target_rect: None,
+            },
+        ));
+        assert_eq!(screen.settled().len(), 2);
+        assert!(host.active_hud_rect().is_some());
+
+        assert!(
+            eventually(|| screen.last().is_empty() && !host.may_show_pixels()),
+            "expired annotation and HUD must clear automatically"
+        );
+        assert!(
+            eventually(|| host.parked.load(Ordering::Acquire)),
+            "host thread must park once all annotations/HUD expire"
+        );
+        assert_eq!(host.active_hud_rect(), None);
+        let settled_frames = screen.frames();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            screen.frames(),
+            settled_frames,
+            "parked host thread paints zero extra frames after expiry"
+        );
+    }
+
+    #[test]
+    fn conceal_hides_and_restores_cursor_annotations_and_hud_together() {
+        use crate::annotations::{annotation_tile_key, hud_tile_key};
+        use cua_driver_contract::{OverlayShape, OverlayTone};
+
+        let (host, screen) = running(CursorConfig::default());
+        assert!(host.send("combo", SnapTo { x: 40.0, y: 40.0 }));
+        assert!(host.set_annotations(
+            "combo",
+            vec![ResolvedAnnotation {
+                id: "target".to_owned(),
+                shape: OverlayShape::Circle,
+                rect: [200.0, 200.0, 80.0, 80.0],
+                label: Some("Target".to_owned()),
+                tone: OverlayTone::Warning,
+                ttl: Duration::from_secs(10),
+                pin: None,
+            }],
+        ));
+        assert!(host.set_hud_text(
+            "combo",
+            ResolvedHudText {
+                text: "Confirm action".to_owned(),
+                placement: OverlayHudPlacement::NearTarget,
+                ttl: Duration::from_secs(10),
+                target_rect: Some([200.0, 200.0, 80.0, 80.0]),
+            },
+        ));
+        let tiles = screen.settled();
+        let ann_key = annotation_tile_key("combo", "target");
+        let hud_key = hud_tile_key("combo");
+        assert_eq!(
+            sessions(&tiles),
+            ["combo", ann_key.as_str(), hud_key.as_str()]
+        );
+        assert!(host.active_hud_rect().is_some());
+
+        let concealed = host.conceal(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            sessions(&concealed.tiles),
+            ["combo", ann_key.as_str(), hud_key.as_str()]
+        );
+        assert!(screen.last().is_empty());
+        assert!(!host.may_show_pixels());
+        assert_eq!(host.active_hud_rect(), None);
+
+        drop(concealed);
+        assert!(eventually(|| {
+            sessions(&screen.last()) == ["combo", ann_key.as_str(), hud_key.as_str()]
+                && host.may_show_pixels()
+                && host.active_hud_rect().is_some()
+        }));
+    }
+
+    #[test]
+    fn ff4_excluded_window_ids_and_lock_free_hud_rect_cover_annotations_and_review_override() {
+        use cua_driver_contract::{OverlayShape, OverlayTone};
+
+        struct DynamicSurface {
+            tile_windows: Vec<u64>,
+        }
+
+        impl OverlaySurface for DynamicSurface {
+            fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost> {
+                Ok(vec![Display {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 800.0,
+                    scale: 1.0,
+                    pixels_per_unit: 1.0,
+                }])
+            }
+
+            fn present(&mut self, tiles: &[Tile]) -> Result<(), SurfaceLost> {
+                self.tile_windows = (0..tiles.len()).map(|i| 1000 + i as u64).collect();
+                Ok(())
+            }
+
+            fn excluded_window_ids(&self) -> Vec<u64> {
+                self.tile_windows.clone()
+            }
+        }
+
+        let host = configured(CursorConfig::default());
+        host.start(|| {
+            Ok(Box::new(DynamicSurface {
+                tile_windows: Vec::new(),
+            }))
+        });
+
+        assert!(host.set_annotations(
+            "ff4",
+            vec![
+                ResolvedAnnotation {
+                    id: "a1".to_owned(),
+                    shape: OverlayShape::Box,
+                    rect: [40.0, 50.0, 100.0, 40.0],
+                    label: None,
+                    tone: OverlayTone::Info,
+                    ttl: Duration::from_secs(10),
+                    pin: None,
+                },
+                ResolvedAnnotation {
+                    id: "a2".to_owned(),
+                    shape: OverlayShape::Arrow,
+                    rect: [300.0, 200.0, 60.0, 60.0],
+                    label: Some("Here".to_owned()),
+                    tone: OverlayTone::Danger,
+                    ttl: Duration::from_secs(10),
+                    pin: None,
+                },
+            ],
+        ));
+        assert!(host.set_hud_text(
+            "ff4",
+            ResolvedHudText {
+                text: "FF-4 exclusion check".to_owned(),
+                placement: OverlayHudPlacement::TopCenter,
+                ttl: Duration::from_secs(10),
+                target_rect: None,
+            },
+        ));
+
+        assert!(eventually(|| host.excluded_window_ids() == [1000, 1001, 1002]));
+        assert!(host.owns_window(1000) && host.owns_window(1001) && host.owns_window(1002));
+
+        let banner_rect = host.active_hud_rect().expect("HUD banner rect must be published");
+        assert!(banner_rect[2] > 0.0 && banner_rect[3] > 0.0);
+        assert!(banner_rect[0] >= 0.0 && banner_rect[1] >= 0.0);
+
+        // ReviewPause HUD bounds take precedence over the HUD banner without blocking reads.
+        let review_rect = [400.0, 300.0, 320.0, 140.0];
+        host.set_review_hud_rect(Some(review_rect));
+        assert_eq!(host.active_hud_rect(), Some(review_rect));
+        host.set_review_hud_rect(None);
+        assert_eq!(host.active_hud_rect(), Some(banner_rect));
+
+        // Removing the session clears both its annotations and its HUD cleanly.
+        host.remove("ff4");
+        assert!(eventually(|| host.excluded_window_ids().is_empty()));
+        assert_eq!(host.active_hud_rect(), None);
+        assert_eq!(host.annotation_counts("ff4"), (0, false));
     }
 }

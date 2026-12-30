@@ -9,6 +9,7 @@
 //! 4. An [`OverlaySurface`] per OS, in the platform crates, that puts tiles
 //!    on screen in click-through windows.
 
+pub mod annotations;
 pub mod capture_exclusion;
 pub mod host;
 pub mod raster;
@@ -20,13 +21,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub use annotations::{
+    annotation_tile_key, hud_tile_key, is_annotation_or_hud_tile_key, AnchorResolution,
+    OverlayAnnotations, ResolvedAnchor, ResolvedAnnotation, ResolvedHudText,
+    ANNOTATION_TILE_PREFIX, HUD_TILE_PREFIX,
+};
 pub use host::{
     draws_cursor, Blank, Concealed, Display, Opened, OverlayHost, OverlaySurface, SurfaceLost,
     OVERLAY, RESTACK_EVERY,
 };
 pub use raster::{
-    sanitize_session_label, session_fill, Pose, Tile, BADGE_CENTER_X, BADGE_HEIGHT,
-    BADGE_MAX_WIDTH, BADGE_TOP,
+    sanitize_overlay_text, sanitize_session_label, session_fill, Pose, Tile, BADGE_CENTER_X,
+    BADGE_HEIGHT, BADGE_MAX_WIDTH, BADGE_TOP,
 };
 pub use state::{ease_out, GLIDE_SECS};
 
