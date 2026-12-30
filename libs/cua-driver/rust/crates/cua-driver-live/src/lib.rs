@@ -22,6 +22,7 @@ mod dispatch;
 mod journal;
 mod lookup;
 mod os;
+mod overlay;
 mod preview;
 mod program;
 mod relay;
@@ -39,13 +40,19 @@ use cua_driver_core::ipc::lanes::{self, Surface};
 
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
-use cua_driver_contract::ActionEffect;
+use cua_driver_contract::{ActionEffect, ActuationProfile, OverlayInput, OverlayMode};
 use cua_driver_core::desktop_state::FocusCleanupError;
+use cua_driver_core::pacing::{actuation_timings, ActuationTimings};
+use cua_driver_core::user_takeover::TakeoverHookCapability;
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::Instant;
 
 pub use lanes::LiveGrant as Grant;
@@ -276,6 +283,12 @@ struct Live {
     browser: browser::Session,
     // The host locked the target with --pid. Otherwise apps selects it.
     scoped: bool,
+    // True only under `--profile copilot` (`CUA_DRIVER_PROFILE=copilot`).
+    copilot: bool,
+    overlay_mode: OverlayMode,
+    actuation_profile: ActuationProfile,
+    takeover_capability: TakeoverHookCapability,
+    overlay_sessions: BTreeSet<String>,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
 }
@@ -649,8 +662,54 @@ impl Live {
     }
 
     async fn stop(&mut self) {
+        self.clear_overlays();
         self.browser = browser::Session::default();
         self.clear_native().await;
+    }
+
+    fn clear_overlays(&mut self) {
+        for key in std::mem::take(&mut self.overlay_sessions) {
+            cursor_overlay::OVERLAY.clear_annotations(&key);
+        }
+    }
+
+    fn set_actuation_profile(
+        &mut self,
+        profile: ActuationProfile,
+    ) -> std::result::Result<ActuationTimings, &'static str> {
+        let timings = actuation_timings(profile, self.takeover_capability)?;
+        self.actuation_profile = profile;
+        Ok(timings)
+    }
+
+    fn apply_overlay(&mut self, input: OverlayInput, log: &mut Journal) {
+        let empty = BTreeMap::new();
+        let (pin_window, element_frames) = match self.ready() {
+            Some((view, _)) => (Some(view.window), &view.element_frames),
+            None => (None, &empty),
+        };
+        match overlay::apply(
+            &cursor_overlay::OVERLAY,
+            &self.driver.scope,
+            &mut self.overlay_mode,
+            pin_window,
+            element_frames,
+            input,
+        ) {
+            Ok(outcome) => {
+                if outcome.output.active_annotations > 0 || outcome.output.hud_active {
+                    self.overlay_sessions.insert(outcome.session_key.clone());
+                } else {
+                    self.overlay_sessions.remove(&outcome.session_key);
+                }
+                log.outcome_mut().overlay_exclusion_status =
+                    overlay::current_exclusion_status(&cursor_overlay::OVERLAY);
+                log.push(outcome.to_json_value().to_string());
+            }
+            Err(error) => {
+                log.fail(format!("Invalid overlay request, nothing sent: {error}"));
+            }
+        }
     }
 
     async fn clear_native(&mut self) {
@@ -681,6 +740,26 @@ impl Live {
         if turn.stop && !(stopped && self.scoped) {
             self.stop().await;
             return log.push("Stopped. No actions sent. Previews discarded.");
+        }
+        if let Some(profile) = turn.actuation_profile {
+            if !self.copilot {
+                log.set_error_code("copilot_profile_required");
+                return log.fail("actuation_profile requires --profile copilot.");
+            }
+            if let Err(code) = self.set_actuation_profile(profile) {
+                log.set_error_code(code);
+                return log.fail(format!(
+                    "{code}: fast actuation profile requires an active OS takeover hook."
+                ));
+            }
+        }
+        if self.overlay_mode == OverlayMode::Guide
+            && turn.actions.first().is_some_and(program::Action::is_os_input)
+        {
+            log.set_error_code("guide_mode_input_blocked");
+            return log.fail(
+                "guide_mode_input_blocked: OS input is blocked while overlay mode is `guide`. Switch to `act` mode to resume input.",
+            );
         }
         if stopped {
             return log.fail(if self.scoped {
@@ -1027,6 +1106,13 @@ impl Live {
         for (i, mut step) in steps.into_iter().enumerate() {
             let action = &actions[i];
             let n = i + 1;
+            if self.overlay_mode == OverlayMode::Guide && action.is_os_input() {
+                log.set_error_code("guide_mode_input_blocked");
+                log.fail(format!(
+                    "Stopped before action {n}: guide_mode_input_blocked (overlay mode is `guide`)."
+                ));
+                break;
+            }
             let check = frame_check(actions, i);
             #[cfg(feature = "experimental-realtime")]
             let check = if self.push {
@@ -1268,6 +1354,11 @@ impl Live {
         let view = View {
             pid: self.driver.target.pid,
             rows: program::rows(&data),
+            element_frames: if image_only {
+                BTreeMap::new()
+            } else {
+                program::element_frames(&data)
+            },
             id: self.views,
             window: id,
             // Some SDKs preserve an earlier snapshot on a capture-only
@@ -1280,6 +1371,8 @@ impl Live {
             pixels,
             bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
         };
+        log.outcome_mut().overlay_exclusion_status =
+            overlay::exclusion_status_from_capture(&data, &cursor_overlay::OVERLAY);
         log.push(format!("Current view {} · window {id}\n{tree}", view.id));
         if partial && transient_gap(&r.images, &data) {
             log.push("Accessibility timed out before returning controls. Observe again with {} to refresh them.");
@@ -1314,10 +1407,19 @@ pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, grant.pid.is_some()))
+    rt.block_on(session(driver, grant.pid.is_some(), grant.copilot))
 }
 
+#[cfg(test)]
 fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
+    new_session_with_copilot(driver, scoped, false)
+}
+
+fn new_session_with_copilot(
+    driver: Driver,
+    scoped: bool,
+    copilot: bool,
+) -> (Live, preview::Viewer) {
     let (preview, viewer) = preview::channel();
     let live = Live {
         preview,
@@ -1327,13 +1429,24 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
         browser: browser::Session::default(),
         state: if scoped { State::Idle } else { State::Stopped },
         scoped,
+        copilot,
+        overlay_mode: OverlayMode::Act,
+        actuation_profile: ActuationProfile::Balanced,
+        takeover_capability: TakeoverHookCapability::Unavailable {
+            reason: if copilot {
+                "hook_not_started"
+            } else {
+                "turn_based_profile"
+            },
+        },
+        overlay_sessions: BTreeSet::new(),
         #[cfg(feature = "experimental-realtime")]
         push: false,
     };
     (live, viewer)
 }
 
-async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
+async fn session(mut driver: Driver, scoped: bool, copilot: bool) -> Result<()> {
     // The desktop surface routes browser and unlisted registry calls
     // through the same transport session.
     let desktop = if scoped {
@@ -1343,7 +1456,7 @@ async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
         driver.transport = Some(desktop.transport().into());
         Some(desktop)
     };
-    let (mut live, viewer) = new_session(driver, scoped);
+    let (mut live, viewer) = new_session_with_copilot(driver, scoped, copilot);
     let result = transport::serve(&mut live, viewer, desktop.as_ref()).await;
     live.driver.sdk.shutdown().await?;
     result
@@ -1397,7 +1510,7 @@ where
     lanes::acknowledge(&mut writer, &session, &frames).await?;
     let mut driver = Driver::new(driver, target, grant);
     driver.transport = transport.map(Into::into);
-    let (mut live, viewer) = new_session(driver, scoped);
+    let (mut live, viewer) = new_session_with_copilot(driver, scoped, grant.copilot);
     transport::serve_io(
         &mut live,
         viewer,

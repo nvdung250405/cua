@@ -6,10 +6,11 @@
 
 use super::{camera::Capture, os};
 use anyhow::{ensure, Context, Result};
-use cua_driver_contract::{ScreenSizeOutput, WindowBounds};
+use cua_driver_contract::{ActuationProfile, ScreenSizeOutput, WindowBounds};
 use cua_driver_core::{browser::MAX_VIEW_QUERY_CHARS, image_defaults::ImageDefaults};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 // Keep the model out of raw modifiers and desktop-wide hotkeys.
 const KEYS: &[&str] = &[
@@ -53,6 +54,7 @@ pub struct Turn {
     pub stop: bool,
     pub wait_ms: u64,
     pub wait_for: Option<WaitFor>,
+    pub actuation_profile: Option<ActuationProfile>,
 }
 
 pub fn check_query(query: &str) -> Result<()> {
@@ -320,6 +322,12 @@ impl Action {
     pub fn uses_pixels(&self) -> bool {
         !matches!(self, Self::Expect(_)) && self.check_points().is_some()
     }
+
+    /// Whether this action dispatches OS input (blocked when `overlay` is in
+    /// `guide` mode).
+    pub fn is_os_input(&self) -> bool {
+        !matches!(self, Self::Expect(_))
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -334,12 +342,48 @@ pub fn rows(data: &Value) -> Vec<Row> {
     Vec::deserialize(&data["elements"]).unwrap_or_default()
 }
 
+/// Extract valid `element_token -> [x, y, width, height]` frames from a
+/// `get_window_state` payload for `overlay` anchor resolution.
+pub fn element_frames(data: &Value) -> BTreeMap<String, [f64; 4]> {
+    let mut frames = BTreeMap::new();
+    let snapshot = data["snapshot_id"].as_str();
+    let Some(elements) = data["elements"].as_array() else {
+        return frames;
+    };
+    for element in elements {
+        let token = element["element_token"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                let snap = snapshot?;
+                let idx = element["element_index"].as_u64()?;
+                Some(format!("{snap}:{idx}"))
+            });
+        let Some(token) = token else {
+            continue;
+        };
+        let frame = &element["frame"];
+        let x = frame["x"].as_f64();
+        let y = frame["y"].as_f64();
+        let w = frame["w"].as_f64().or_else(|| frame["width"].as_f64());
+        let h = frame["h"].as_f64().or_else(|| frame["height"].as_f64());
+        if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
+            if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+            {
+                frames.insert(token, [x, y, w, h]);
+            }
+        }
+    }
+    frames
+}
+
 pub struct View {
     pub pid: u32,
     pub id: u64,
     pub window: u64,
     pub snapshot: Option<String>,
     pub rows: Vec<Row>,
+    pub element_frames: BTreeMap<String, [f64; 4]>,
     pub pixels: Option<(u64, u64)>,
     pub bounds: Option<WindowBounds>,
 }
@@ -675,6 +719,7 @@ mod tests {
             window: 9,
             snapshot: Some("s00000003".into()),
             rows: Vec::new(),
+            element_frames: BTreeMap::new(),
             pixels: Some((100, 60)),
             bounds: None,
         }

@@ -407,6 +407,9 @@ fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> b
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
+    if !options.legacy_mcp && !options.text_only && !cua_driver_core::embedded_mode() {
+        options.resolved_profile().map_err(anyhow::Error::msg)?;
+    }
     let live = options.live();
     // A host-locked session always runs in this process.
     let direct = options.pid.is_some()

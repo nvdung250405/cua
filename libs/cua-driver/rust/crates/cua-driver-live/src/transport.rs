@@ -12,20 +12,26 @@
 //! keeping the desktop session open. A v1 tools-only connection uses
 //! the daemon's ordinary call boundary, with no live selection or routers.
 
-use super::{apps, browser, preview, program, text, Journal, Live};
+use super::{apps, browser, overlay, preview, program, text, Journal, Live};
 use crate::{
     direct::{DirectTransport, Registry},
     SdkAdapter,
 };
 use anyhow::Result;
+use cua_driver_contract::{ActuationProfile, OverlayInput, SessionArbitrationState};
 use cua_driver_core::{
     image_defaults::ImageDefaults,
     ipc::lanes::{
         Admitted, Commands, Dispatch, FrameWriter, Lines, Message as Event, TargetEpoch,
         MAX_COMMAND,
     },
+    live_telemetry::LiveProfile,
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
+    user_takeover::{
+        monotonic_now_us, ArbitrationDecision, HudBounds, HumanInputEvent, KillSwitchChord,
+        TakeoverArbiter, TakeoverHookCapability, TakeoverYield,
+    },
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read};
@@ -55,7 +61,77 @@ enum Call {
     Turn(program::Turn),
     Apps(apps::Request),
     Browser(browser::Request),
+    Overlay(OverlayInput),
     Forward(Request),
+}
+
+enum Interrupt {
+    Cancel,
+    Stop(Admitted),
+    Takeover(TakeoverYield),
+}
+
+pub(super) struct TakeoverRuntime {
+    arbiter: TakeoverArbiter,
+    events: mpsc::Receiver<HumanInputEvent>,
+    _hook: Option<super::os::TakeoverHookHandle>,
+    _bridge: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TakeoverRuntime {
+    fn start_live(live: &mut Live) -> Option<Self> {
+        if !live.copilot {
+            return None;
+        }
+        let arbiter = TakeoverArbiter::with_defaults();
+        let kill_switch = KillSwitchChord::default_for_platform(super::os::contract_platform());
+        let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<HumanInputEvent>(64);
+        let (capability, hook) = super::os::start_takeover_hook(kill_switch, std_tx);
+        live.takeover_capability = capability;
+        let (tokio_tx, tokio_rx) = mpsc::channel::<HumanInputEvent>(64);
+        let bridge = hook.as_ref().map(|_| {
+            std::thread::Builder::new()
+                .name("cua-takeover-bridge".into())
+                .spawn(move || {
+                    while let Ok(event) = std_rx.recv() {
+                        if tokio_tx.try_send(event).is_err() && tokio_tx.is_closed() {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+        });
+        Some(Self {
+            arbiter,
+            events: tokio_rx,
+            _hook: hook,
+            _bridge: bridge.flatten(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        arbiter: TakeoverArbiter,
+        events: mpsc::Receiver<HumanInputEvent>,
+    ) -> Self {
+        Self {
+            arbiter,
+            events,
+            _hook: None,
+            _bridge: None,
+        }
+    }
+
+    fn has_live_hook(&self) -> bool {
+        self._hook.is_some()
+    }
+}
+
+async fn recv_takeover_event(takeover: &mut Option<TakeoverRuntime>) -> Option<HumanInputEvent> {
+    match takeover.as_mut() {
+        Some(rt) => rt.events.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Desktop {
@@ -157,15 +233,15 @@ impl Desktop {
     }
 }
 
-fn tools(desktop: Option<&Desktop>) -> Value {
+fn tools(desktop: Option<&Desktop>, copilot: bool) -> Value {
     if desktop.is_some_and(|d| d.registry.is_some()) {
         return Value::Null; // Borrow the SDK inventory on demand.
     }
     // Advertise the platform surface independently of the connection's
     // foreground grant. Check that grant again at dispatch.
     let mut tools = program::inventory(super::os::menus(true), desktop.is_some());
+    let list = tools["tools"].as_array_mut().expect("tool list");
     if let Some(desktop) = desktop {
-        let list = tools["tools"].as_array_mut().expect("tool list");
         list.insert(
             0,
             apps::tool(desktop.lists("launch_app"), desktop.browser.is_some()),
@@ -174,6 +250,9 @@ fn tools(desktop: Option<&Desktop>) -> Value {
             list.push(browser::tool());
         }
     }
+    if copilot {
+        list.push(overlay::tool());
+    }
     tools
 }
 
@@ -181,12 +260,21 @@ fn parse_call(
     req: &Request,
     desktop: Option<&Desktop>,
     image: ImageDefaults,
+    copilot: bool,
 ) -> Result<Call, String> {
     let call = req.tool_call().map_err(|_| "missing tool")?;
     match (call.name.as_str(), desktop) {
         ("computer", _) => serde_json::from_value(call.args)
             .map(Call::Turn)
             .map_err(|e| format!("Invalid program, nothing sent: {e}")),
+        ("overlay", _) if copilot => {
+            let input: OverlayInput = serde_json::from_value(call.args)
+                .map_err(|e| format!("Invalid overlay request, nothing sent: {e}"))?;
+            input
+                .validate()
+                .map_err(|e| format!("Invalid overlay request, nothing sent: {e}"))?;
+            Ok(Call::Overlay(input))
+        }
         ("apps", Some(_)) => serde_json::from_value(call.args)
             .map(Call::Apps)
             .map_err(|e| format!("Invalid apps request, nothing sent: {e}")),
@@ -241,6 +329,7 @@ fn skill_request(req: &Request) -> bool {
 /// Every request except a tool call. Resource reads see the last published
 /// preview or the compiled-in skill pack and have no access to the actor or
 /// its SDK, so they are served even while a call runs.
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     req: &Request,
     id: Value,
@@ -249,12 +338,13 @@ async fn answer(
     desktop: Option<&Desktop>,
     busy: bool,
     era: mcp_wire::ProtocolEra,
-) -> Response {
+    copilot: Option<(TakeoverHookCapability, ActuationProfile)>,
+) -> (Response, Option<Value>) {
     if let Some(d) = desktop.filter(|d| d.registry.is_some()) {
         if let Some(reply) = mcp_wire::handle_metadata_request(req, id.clone()) {
-            return reply;
+            return (reply, None);
         }
-        return match req.method.as_str() {
+        let reply = match req.method.as_str() {
             "tools/list" => Response::ok(id, d.direct.sdk.tools_list().await),
             "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
                 Response::ok(id, initialize_result())
@@ -264,16 +354,17 @@ async fn answer(
             }
             method => Response::method_not_found(id, method),
         };
+        return (reply, None);
     }
     let browser = desktop.and_then(|d| d.browser.as_ref());
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
         if let Some(reply) = mcp_skills::handle_packed(req, id.clone()) {
-            return reply;
+            return (reply, None);
         }
     }
     match req.method.as_str() {
-        "ping" => Response::ok(id, json!({})),
+        "ping" => (Response::ok(id, json!({})), None),
         "resources/list" if desktop => {
             let mut resources = vec![preview::resource()];
             resources.extend(
@@ -283,12 +374,16 @@ async fn answer(
                     .flatten()
                     .cloned(),
             );
-            Response::ok(id, json!({"resources":resources}))
+            (Response::ok(id, json!({"resources":resources})), None)
         }
-        "desktop/watch" | "desktop/unwatch" => viewer.request(req, id),
-        method if method.starts_with("resources/") => viewer.request(req, id),
-        "tools/list" => Response::ok(id, tools.clone()),
-        _ if busy => Response::error(id, -32000, "A turn is in progress. No actions queued."),
+        "desktop/watch" | "desktop/unwatch" => (viewer.request(req, id), None),
+        "subscriptions/listen" | "subscriptions/cancel" => viewer.request_with_notice(req, id),
+        method if method.starts_with("resources/") => (viewer.request(req, id), None),
+        "tools/list" => (Response::ok(id, tools.clone()), None),
+        _ if busy => (
+            Response::error(id, -32000, "A turn is in progress. No actions queued."),
+            None,
+        ),
         "initialize" | "server/discover" => {
             let mut info = initialize_result();
             if req.method == "server/discover" {
@@ -306,9 +401,20 @@ async fn answer(
                 info["capabilities"] = json!({"tools":{},"resources":{"subscribe":true}});
                 info["instructions"] = json!("Use computer for the authorized app.");
             }
-            Response::ok(id, info)
+            if let Some((cap, profile)) = copilot {
+                info["capabilities"]["experimental"] = json!({
+                    "ai.cua/copilot": {
+                        "profile": "copilot",
+                        "takeover_hook": cap.as_str(),
+                        "actuation_profile": profile,
+                        "overlay": true,
+                        "guide_mode": true,
+                    }
+                });
+            }
+            (Response::ok(id, info), None)
         }
-        method => Response::method_not_found(id, method),
+        method => (Response::method_not_found(id, method), None),
     }
 }
 
@@ -322,11 +428,15 @@ async fn send_metadata(
     desktop: Option<&Desktop>,
     busy: bool,
     era: mcp_wire::ProtocolEra,
+    copilot: Option<(TakeoverHookCapability, ActuationProfile)>,
 ) -> Result<()> {
     let streaming = viewer.streaming();
-    let reply = answer(req, id, viewer, tools, desktop, busy, era).await;
+    let (reply, notice) = answer(req, id, viewer, tools, desktop, busy, era, copilot).await;
     if streaming && !viewer.streaming() {
         out.clear_preview();
+    }
+    if let Some(notice) = notice {
+        out.event(Event::Notice(notice))?;
     }
     out.send(mcp_wire::finish_response(era, &req.method, reply))
 }
@@ -433,6 +543,7 @@ async fn run(
 ) -> Option<Response> {
     match call {
         Call::Turn(turn) => live.turn(turn, log).await,
+        Call::Overlay(input) => live.apply_overlay(input, log),
         Call::Browser(request) => {
             let desktop = desktop.expect("browser requires desktop surface");
             Box::pin(browser::run(live, desktop, request, log)).await;
@@ -458,12 +569,25 @@ async fn run(
 
 async fn requests(
     live: &mut Live,
+    viewer: preview::Viewer,
+    out: &Output,
+    desktop: Option<&Desktop>,
+    rx: mpsc::Receiver<Message>,
+) -> Result<()> {
+    let takeover = TakeoverRuntime::start_live(live);
+    requests_with_takeover(live, viewer, out, desktop, rx, takeover).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn requests_with_takeover(
+    live: &mut Live,
     mut viewer: preview::Viewer,
     out: &Output,
     desktop: Option<&Desktop>,
     mut rx: mpsc::Receiver<Message>,
+    mut takeover: Option<TakeoverRuntime>,
 ) -> Result<()> {
-    let tools = tools(desktop);
+    let tools = tools(desktop, live.copilot);
     let mut protocol = Commands::default();
     let registry = desktop.filter(|d| d.registry.is_some());
     let mut observed =
@@ -471,14 +595,23 @@ async fn requests(
     let desktop_state = cua_driver_core::desktop_state::desktop();
     let mut seen = desktop_state.snapshot();
     let mut warned = None;
+    let mut takeover_open = takeover.is_some();
     loop {
         let check = viewer.streaming() && live.ready().is_some_and(|(v, _)| Some(v.id) != warned);
+        let mut drain_idle_takeover =
+            takeover_open && takeover.as_ref().is_some_and(TakeoverRuntime::has_live_hook);
         let incoming = async {
             loop {
                 tokio::select! {
                     biased;
                     message = rx.recv() => return Ok::<_, anyhow::Error>(message),
                     notice = viewer.notification() => out.update(notice)?,
+                    event = recv_takeover_event(&mut takeover), if drain_idle_takeover => {
+                        if event.is_none() {
+                            takeover_open = false;
+                            drain_idle_takeover = false;
+                        }
+                    }
                 }
             }
         };
@@ -518,6 +651,9 @@ async fn requests(
             Dispatch::Request(call) | Dispatch::Stop(call) => call,
             _ => continue,
         };
+        let copilot_cap = live
+            .copilot
+            .then_some((live.takeover_capability, live.actuation_profile));
         if req.method == "stop" {
             live.stop().await;
             out.epoch(0);
@@ -538,7 +674,18 @@ async fn requests(
                     observed = true;
                 }
             }
-            send_metadata(out, &req, id, &mut viewer, &tools, desktop, false, era).await?;
+            send_metadata(
+                out,
+                &req,
+                id,
+                &mut viewer,
+                &tools,
+                desktop,
+                false,
+                era,
+                copilot_cap,
+            )
+            .await?;
             continue;
         }
         // An interrupted worker can still be unwinding a native call.
@@ -566,7 +713,7 @@ async fn requests(
             }
             Call::Forward(req)
         } else {
-            match parse_call(&req, desktop, live.driver.image) {
+            match parse_call(&req, desktop, live.driver.image, live.copilot) {
                 Ok(call) => call,
                 Err(message) => {
                     let reply = Response::error(id, -32602, message);
@@ -593,7 +740,17 @@ async fn requests(
             out.send(mcp_wire::finish_response(era, &method, reply))?;
             continue;
         }
+        if let Some(rt) = takeover.as_mut() {
+            if rt.arbiter.state() == SessionArbitrationState::PausedByUser {
+                rt.arbiter.resume();
+            } else {
+                rt.arbiter.reset_pointer_anchor();
+            }
+        }
         let mut log = Journal::new(total);
+        if live.copilot {
+            log.set_profile(LiveProfile::RealtimeCopilot);
+        }
         #[cfg(feature = "experimental-realtime")]
         let push = viewer.push;
         // At most one receipt per admitted action. A viewer cannot
@@ -602,9 +759,9 @@ async fn requests(
         if total > 0 && (token.is_string() || token.is_i64() || token.is_u64()) {
             log.progress = Some(tx);
         }
-        // Keep the journal outside the future. On stop, drop the
-        // in-flight call first, then revoke the target before writing
-        // any response (even to a client that stopped reading).
+        // Keep the journal outside the future. On stop or user takeover,
+        // drop the in-flight call first, then release held input before
+        // writing any response (even to a client that stopped reading).
         let mut closed = false;
         let outcome = {
             let running = async {
@@ -630,11 +787,11 @@ async fn requests(
                     message = rx.recv() => {
                         let Some(message) = message else {
                             closed = true;
-                            break Err(None);
+                            break Err(Interrupt::Cancel);
                         };
                         match admit(out, &mut protocol, message, Some(&id))? {
-                            Dispatch::Cancel => break Err(None),
-                            Dispatch::Stop(stop) => break Err(Some(stop)),
+                            Dispatch::Cancel => break Err(Interrupt::Cancel),
+                            Dispatch::Stop(stop) => break Err(Interrupt::Stop(stop)),
                             Dispatch::Request(other) => {
                                 send_metadata(
                                     out,
@@ -645,10 +802,32 @@ async fn requests(
                                     desktop,
                                     true,
                                     other.era,
+                                    copilot_cap,
                                 )
                                 .await?;
                             }
                             Dispatch::Ignore => {}
+                        }
+                    },
+                    event = recv_takeover_event(&mut takeover), if takeover_open => {
+                        match event {
+                            Some(event) => {
+                                if let Some(rt) = takeover.as_mut() {
+                                    let hud = cursor_overlay::OVERLAY
+                                        .active_hud_rect()
+                                        .and_then(HudBounds::from_array);
+                                    rt.arbiter.update_review_hud_bounds(hud);
+                                    let now_us = monotonic_now_us();
+                                    if let ArbitrationDecision::Yield(yield_ev) =
+                                        rt.arbiter.evaluate(event, now_us)
+                                    {
+                                        break Err(Interrupt::Takeover(yield_ev));
+                                    }
+                                }
+                            }
+                            None => {
+                                takeover_open = false;
+                            }
                         }
                     },
                     Some((n, ok)) = steps.recv() => progress(out, &token, n, total, ok)?,
@@ -659,7 +838,60 @@ async fn requests(
         };
         let reply = match outcome {
             Ok(reply) => reply,
-            Err(stop) => {
+            Err(Interrupt::Takeover(yield_ev)) => {
+                // Pause the interrupted turn WITHOUT tearing down the session,
+                // so the model can observe/steer on the very next request.
+                if matches!(live.state, super::State::Executing) {
+                    live.state = super::State::Idle;
+                }
+                let cleanup = cua_driver_core::desktop_state::desktop()
+                    .drain_cancelled()
+                    .await;
+                if let Err(error) = &cleanup {
+                    log.fail(error.to_string());
+                    tracing::warn!(%error, "desktop cleanup after user takeover");
+                }
+                out.epoch(0);
+                {
+                    let outcome = log.outcome_mut();
+                    outcome.user_takeover_triggered = true;
+                    outcome.takeover_latency_us = Some(yield_ev.takeover_latency_us);
+                }
+                let interrupt = yield_ev.into_interrupt(live.views, log.unattempted());
+                out.event(Event::Notice(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cua/interrupt",
+                    "params": interrupt,
+                })))?;
+                log.content.retain(|item| item["type"] == "text");
+                log.set_error_code("user_takeover");
+                log.fail(
+                    "Paused by user takeover. Session remains open; observe or steer before retrying.",
+                );
+                let receipt = log.finish(None);
+                out.send(mcp_wire::finish_response(
+                    era,
+                    &method,
+                    Response::ok(id, receipt),
+                ))?;
+                continue;
+            }
+            Err(Interrupt::Cancel) => {
+                live.stop().await;
+                let cleanup = cua_driver_core::desktop_state::desktop()
+                    .drain_cancelled()
+                    .await;
+                if let Err(error) = &cleanup {
+                    log.fail(error.to_string());
+                    tracing::warn!(%error, "desktop cleanup after cancellation");
+                }
+                out.epoch(0);
+                if closed || live.scoped || desktop.is_none() {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(Interrupt::Stop(stop)) => {
                 live.stop().await;
                 // Dropping the request revoked further input. A native
                 // worker may still own a button release and a focus loan.
@@ -671,42 +903,39 @@ async fn requests(
                     tracing::warn!(%error, "desktop cleanup after cancellation");
                 }
                 out.epoch(0);
-                // A cancelled call gets no reply.
-                if let Some(stop) = stop {
-                    log.content.retain(|item| item["type"] == "text");
-                    log.fail("Stopped. Check earlier actions before retrying.");
-                    let receipt = log.finish(None);
-                    out.send(mcp_wire::finish_response(
-                        era,
-                        &method,
-                        Response::error_with_data(
-                            id,
-                            -32800,
-                            "Stopped. Earlier actions may have run.",
-                            Some(receipt),
-                        ),
-                    ))?;
-                    // Already admitted once, in its own protocol era.
-                    let message = if desktop.is_some() {
-                        "Stopped. Use apps to select an app."
-                    } else {
-                        "Stopped live session."
-                    };
-                    let payload = if stop.request.method == "stop" {
-                        json!({"stopped":true})
-                    } else {
-                        json!({"content":[text(message)]})
-                    };
-                    let reply = match cleanup {
-                        Ok(()) => Response::ok(stop.id, payload),
-                        Err(error) => Response::error(stop.id, -32000, error.to_string()),
-                    };
-                    out.send(mcp_wire::finish_response(
-                        stop.era,
-                        &stop.request.method,
-                        reply,
-                    ))?;
-                }
+                log.content.retain(|item| item["type"] == "text");
+                log.fail("Stopped. Check earlier actions before retrying.");
+                let receipt = log.finish(None);
+                out.send(mcp_wire::finish_response(
+                    era,
+                    &method,
+                    Response::error_with_data(
+                        id,
+                        -32800,
+                        "Stopped. Earlier actions may have run.",
+                        Some(receipt),
+                    ),
+                ))?;
+                // Already admitted once, in its own protocol era.
+                let message = if desktop.is_some() {
+                    "Stopped. Use apps to select an app."
+                } else {
+                    "Stopped live session."
+                };
+                let payload = if stop.request.method == "stop" {
+                    json!({"stopped":true})
+                } else {
+                    json!({"content":[text(message)]})
+                };
+                let reply = match cleanup {
+                    Ok(()) => Response::ok(stop.id, payload),
+                    Err(error) => Response::error(stop.id, -32000, error.to_string()),
+                };
+                out.send(mcp_wire::finish_response(
+                    stop.era,
+                    &stop.request.method,
+                    reply,
+                ))?;
                 if closed || live.scoped || desktop.is_none() {
                     return Ok(());
                 }

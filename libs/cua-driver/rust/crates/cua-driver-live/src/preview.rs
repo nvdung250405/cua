@@ -8,10 +8,16 @@
 
 use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
 pub(super) const URI: &str = "cua://live/preview";
+pub(super) const SUBSCRIPTION_ID_KEY: &str = "io.modelcontextprotocol/subscriptionId";
+
+fn subscription_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
 
 /// An immutable frame. Its sequence is local to this stream and grants no
 /// authority to act.
@@ -123,6 +129,8 @@ pub struct Viewer {
     pub(super) push: bool,
     latest: watch::Receiver<Option<Frame>>,
     demand: watch::Sender<Demand>,
+    legacy_subscribed: bool,
+    listen_subscriptions: BTreeMap<String, bool>,
 }
 
 /// The preview's entry in `resources/list`.
@@ -148,6 +156,8 @@ pub fn channel() -> (Publisher, Viewer) {
             state,
             latest,
             demand,
+            legacy_subscribed: false,
+            listen_subscriptions: BTreeMap::new(),
             #[cfg(feature = "experimental-realtime")]
             push: false,
         },
@@ -155,6 +165,22 @@ pub fn channel() -> (Publisher, Viewer) {
 }
 
 impl Viewer {
+    fn has_listen_preview(&self) -> bool {
+        self.listen_subscriptions.values().any(|wants| *wants)
+    }
+
+    fn sync_demand(&self) {
+        let want = self.legacy_subscribed || self.has_listen_preview();
+        self.demand.send_if_modified(|d| {
+            let next = want || d.desktop;
+            if d.subscribed == next {
+                return false;
+            }
+            d.subscribed = next;
+            true
+        });
+    }
+
     pub fn streaming(&self) -> bool {
         #[cfg(feature = "experimental-realtime")]
         if self.push {
@@ -176,18 +202,189 @@ impl Viewer {
         }
     }
 
+    /// Handle preview resource and MCP `2026-07-28` subscription RPCs,
+    /// returning an optional follow-up notification (such as
+    /// `notifications/subscriptions/acknowledged`) to emit before the reply.
+    pub fn request_with_notice(&mut self, req: &Request, id: Value) -> (Response, Option<Value>) {
+        match req.method.as_str() {
+            "subscriptions/listen" => self.handle_subscriptions_listen(req, id),
+            "subscriptions/cancel" => (self.handle_subscriptions_cancel(req, id), None),
+            _ => (self.request(req, id), None),
+        }
+    }
+
+    fn handle_subscriptions_listen(&mut self, req: &Request, id: Value) -> (Response, Option<Value>) {
+        let Some(params) = req.params.as_ref().and_then(Value::as_object) else {
+            return (
+                Response::error(id, -32602, "subscriptions/listen requires a params object"),
+                None,
+            );
+        };
+        let Some(raw_notifications) = params.get("notifications") else {
+            return (
+                Response::error(id, -32602, "subscriptions/listen requires params.notifications"),
+                None,
+            );
+        };
+
+        let mut wants_preview = false;
+        let acked = match raw_notifications {
+            Value::Array(items) => {
+                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                    if uri != URI {
+                        return (Response::error(id, -32002, "Unknown live resource"), None);
+                    }
+                }
+                let mut accepted = Vec::new();
+                for item in items {
+                    let Some(name) = item.as_str() else {
+                        return (
+                            Response::error(
+                                id,
+                                -32602,
+                                "subscriptions/listen notifications array must contain strings",
+                            ),
+                            None,
+                        );
+                    };
+                    match name {
+                        "notifications/resources/updated" => {
+                            wants_preview = true;
+                            accepted.push(json!(name));
+                        }
+                        "notifications/cua/interrupt"
+                        | "notifications/resources/list_changed"
+                        | "notifications/tools/list_changed" => {
+                            accepted.push(json!(name));
+                        }
+                        _ => {}
+                    }
+                }
+                Value::Array(accepted)
+            }
+            Value::Object(filter) => {
+                let mut accepted = serde_json::Map::new();
+                if let Some(raw_uris) = filter.get("resourceSubscriptions") {
+                    let Some(uris) = raw_uris.as_array() else {
+                        return (
+                            Response::error(
+                                id,
+                                -32602,
+                                "resourceSubscriptions must be an array of URIs",
+                            ),
+                            None,
+                        );
+                    };
+                    let mut accepted_uris = Vec::new();
+                    for uri in uris {
+                        let Some(uri_str) = uri.as_str() else {
+                            return (
+                                Response::error(
+                                    id,
+                                    -32602,
+                                    "resourceSubscriptions entries must be strings",
+                                ),
+                                None,
+                            );
+                        };
+                        if uri_str != URI {
+                            return (Response::error(id, -32002, "Unknown live resource"), None);
+                        }
+                        wants_preview = true;
+                        accepted_uris.push(json!(uri_str));
+                    }
+                    accepted.insert("resourceSubscriptions".into(), Value::Array(accepted_uris));
+                }
+                if filter.get("resourcesListChanged") == Some(&Value::Bool(true)) {
+                    accepted.insert("resourcesListChanged".into(), Value::Bool(true));
+                }
+                if filter.get("toolsListChanged") == Some(&Value::Bool(true)) {
+                    accepted.insert("toolsListChanged".into(), Value::Bool(true));
+                }
+                Value::Object(accepted)
+            }
+            _ => {
+                return (
+                    Response::error(
+                        id,
+                        -32602,
+                        "subscriptions/listen params.notifications must be an array or object",
+                    ),
+                    None,
+                );
+            }
+        };
+
+        self.listen_subscriptions
+            .insert(subscription_key(&id), wants_preview);
+        self.sync_demand();
+        if wants_preview {
+            self.latest.borrow_and_update();
+        }
+        let notice = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {
+                "notifications": acked,
+                "_meta": {
+                    "io.modelcontextprotocol/subscriptionId": id
+                }
+            }
+        });
+        let result = json!({
+            "io.modelcontextprotocol/subscriptionId": id,
+            "_meta": {
+                "io.modelcontextprotocol/subscriptionId": id
+            }
+        });
+        (Response::ok(id, result), Some(notice))
+    }
+
+    fn handle_subscriptions_cancel(&mut self, req: &Request, id: Value) -> Response {
+        let sub_id = req.params.as_ref().and_then(|p| {
+            p.get(SUBSCRIPTION_ID_KEY)
+                .or_else(|| p.get("subscriptionId"))
+                .or_else(|| p.get("id"))
+        });
+        let Some(sub_id) = sub_id else {
+            return Response::error(
+                id,
+                -32602,
+                "subscriptions/cancel requires io.modelcontextprotocol/subscriptionId",
+            );
+        };
+        let removed = self
+            .listen_subscriptions
+            .remove(&subscription_key(sub_id))
+            .is_some();
+        self.sync_demand();
+        Response::ok(
+            id,
+            json!({
+                "cancelled": removed,
+                "io.modelcontextprotocol/subscriptionId": sub_id
+            }),
+        )
+    }
+
     pub fn request(&mut self, req: &Request, id: Value) -> Response {
         let method = req.method.as_str();
         match method {
+            "subscriptions/listen" => return self.handle_subscriptions_listen(req, id).0,
+            "subscriptions/cancel" => return self.handle_subscriptions_cancel(req, id),
             "desktop/watch" | "desktop/unwatch" if self.native => {
                 let watch = method == "desktop/watch";
                 #[cfg(feature = "experimental-realtime")]
                 {
                     self.push = false;
                 }
+                if !watch {
+                    self.legacy_subscribed = false;
+                }
+                let keep_listen = self.has_listen_preview();
                 self.demand.send_modify(|d| {
                     d.desktop = watch;
-                    d.subscribed = watch;
+                    d.subscribed = watch || keep_listen;
                 });
                 self.latest.borrow_and_update();
                 self.state.borrow_and_update();
@@ -218,9 +415,12 @@ impl Viewer {
             {
                 self.push = method == "resources/subscribe" && wants_push;
             }
+            self.legacy_subscribed = method == "resources/subscribe";
+            let keep_listen = self.has_listen_preview();
+            let want_subscribed = self.legacy_subscribed || keep_listen;
             self.demand.send_if_modified(|d| {
                 let before = (d.subscribed, d.desktop);
-                d.subscribed = method == "resources/subscribe";
+                d.subscribed = want_subscribed;
                 d.desktop = false;
                 (d.subscribed, d.desktop) != before
             });

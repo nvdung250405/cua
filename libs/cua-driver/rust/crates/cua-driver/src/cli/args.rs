@@ -528,6 +528,42 @@ impl CursorArgs {
     }
 }
 
+/// Environment variable selecting the packed MCP profile when `--profile` is
+/// omitted (`turn-based` by default, or `copilot`).
+pub const PROFILE_ENV: &str = "CUA_DRIVER_PROFILE";
+
+/// Execution profile for the packed live MCP surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpProfile {
+    #[default]
+    TurnBased,
+    Copilot,
+}
+
+impl McpProfile {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "turn-based" => Ok(Self::TurnBased),
+            "copilot" => Ok(Self::Copilot),
+            other => Err(format!(
+                "invalid MCP profile `{other}`; expected `turn-based` or `copilot`"
+            )),
+        }
+    }
+
+    pub const fn is_copilot(self) -> bool {
+        matches!(self, Self::Copilot)
+    }
+}
+
+impl TryFrom<String> for McpProfile {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
 #[derive(Debug, Default, Args)]
 pub struct McpOptions {
     /// Connect to a daemon on this socket or named pipe.
@@ -585,6 +621,16 @@ pub struct McpOptions {
         conflicts_with_all = ["text_only", "legacy_mcp", "embedded"],
     )]
     pub image_quality: Option<u8>,
+    /// Packed live execution profile: `turn-based` (default, background A22)
+    /// or `copilot` (enables the `overlay` tool, Guide mode hard-lock, and
+    /// OS-level user-takeover arbitration). Falls back to `CUA_DRIVER_PROFILE`.
+    #[arg(
+        long,
+        value_name = "PROFILE",
+        value_parser = PossibleValuesParser::new(["turn-based", "copilot"]).try_map(McpProfile::try_from),
+        conflicts_with_all = ["text_only", "legacy_mcp", "embedded"],
+    )]
+    pub profile: Option<McpProfile>,
     #[command(flatten)]
     pub embedding: EmbeddingArgs,
     #[command(flatten)]
@@ -596,9 +642,28 @@ impl McpOptions {
         self.embedding.export();
     }
 
+    /// Resolve the effective MCP profile: CLI `--profile` wins over
+    /// `CUA_DRIVER_PROFILE`, defaulting to `turn-based`.
+    pub fn resolved_profile(&self) -> Result<McpProfile, String> {
+        if let Some(profile) = self.profile {
+            return Ok(profile);
+        }
+        match crate::env_vars::var(PROFILE_ENV) {
+            Some(raw) if !raw.trim().is_empty() => McpProfile::parse(&raw),
+            _ => Ok(McpProfile::TurnBased),
+        }
+    }
+
     /// The packed-surface session these options ask for, or `None` when they
     /// leave the choice of surface open.
     pub fn live(&self) -> Option<Grant> {
+        let copilot = !self.legacy_mcp
+            && !self.text_only
+            && !self.embedding.embedded
+            && self
+                .resolved_profile()
+                .map(McpProfile::is_copilot)
+                .unwrap_or(false);
         let grant = Grant {
             pid: self.pid,
             foreground: self.foreground,
@@ -607,6 +672,7 @@ impl McpOptions {
                 format: self.image_format,
                 quality: self.image_quality,
             },
+            copilot,
         };
         (self.explicit_live || grant != Grant::default()).then_some(grant)
     }
@@ -1284,4 +1350,69 @@ Examples:
         #[arg(long, required = true)]
         json: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env_vars::Overrides;
+
+    fn parse_mcp(args: &[&str]) -> Result<McpOptions, clap::Error> {
+        let cli = Cli::try_parse_from(std::iter::once("cua-driver").chain(args.iter().copied()))?;
+        match cli.command {
+            Some(Cmd::Mcp(options)) => Ok(options),
+            other => panic!("expected mcp command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn profile_flag_and_env_resolve_with_cli_precedence_and_strict_validation() {
+        let mut env = Overrides::new();
+        env.unset(PROFILE_ENV);
+
+        // Default is turn-based (`copilot == false`).
+        let default = parse_mcp(&["mcp"]).unwrap();
+        assert_eq!(default.resolved_profile(), Ok(McpProfile::TurnBased));
+        assert_eq!(default.live(), None);
+
+        // Explicit `--profile copilot` sets `copilot == true`.
+        let cli_copilot = parse_mcp(&["mcp", "--profile", "copilot"]).unwrap();
+        assert_eq!(cli_copilot.resolved_profile(), Ok(McpProfile::Copilot));
+        assert_eq!(
+            cli_copilot.live(),
+            Some(Grant {
+                copilot: true,
+                ..Default::default()
+            })
+        );
+
+        // `CUA_DRIVER_PROFILE=copilot` enables copilot when CLI flag is omitted.
+        env.set(PROFILE_ENV, "copilot");
+        let from_env = parse_mcp(&["mcp"]).unwrap();
+        assert_eq!(from_env.resolved_profile(), Ok(McpProfile::Copilot));
+        assert_eq!(
+            from_env.live(),
+            Some(Grant {
+                copilot: true,
+                ..Default::default()
+            })
+        );
+
+        // Explicit CLI `--profile turn-based` overrides `CUA_DRIVER_PROFILE=copilot`.
+        let cli_override = parse_mcp(&["mcp", "--profile", "turn-based"]).unwrap();
+        assert_eq!(cli_override.resolved_profile(), Ok(McpProfile::TurnBased));
+        assert_eq!(cli_override.live(), None);
+
+        // Invalid env value is rejected clearly.
+        env.set(PROFILE_ENV, "turbo");
+        let bad_env = parse_mcp(&["mcp"]).unwrap();
+        assert!(bad_env.resolved_profile().is_err());
+
+        // Invalid CLI value and legacy/embedded conflicts are rejected at parse time.
+        env.unset(PROFILE_ENV);
+        assert!(parse_mcp(&["mcp", "--profile", "invalid"]).is_err());
+        assert!(parse_mcp(&["mcp", "--profile", "copilot", "--legacy-mcp"]).is_err());
+        assert!(parse_mcp(&["mcp", "--profile", "copilot", "--text-only"]).is_err());
+        assert!(parse_mcp(&["mcp", "--profile", "copilot", "--embedded"]).is_err());
+    }
 }

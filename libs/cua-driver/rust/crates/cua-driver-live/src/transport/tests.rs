@@ -318,8 +318,8 @@ async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
     };
 
     // Single-PID mode (`cua-driver mcp --pid PID`) exposes only `computer`.
-    let single_pid_tools = tools(None);
-    let single_pid_reply = answer(
+    let single_pid_tools = tools(None, false);
+    let (single_pid_reply, single_pid_notice) = answer(
         &req,
         json!(1),
         &mut viewer,
@@ -327,8 +327,10 @@ async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
         None,
         false,
         mcp_wire::ProtocolEra::Modern,
+        None,
     )
     .await;
+    assert!(single_pid_notice.is_none());
     assert_eq!(tool_names(single_pid_reply), vec!["computer"]);
 
     // Default desktop packed mode (`cua-driver mcp`) exposes at most
@@ -336,8 +338,8 @@ async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
     // browser policy is off), never opt-in overlay/realtime tools.
     let sdk = crate::sdk_adapter::host_driver();
     let mut desktop = Desktop::load(sdk.clone()).await.unwrap();
-    let packed_tools = tools(Some(&desktop));
-    let packed_reply = answer(
+    let packed_tools = tools(Some(&desktop), false);
+    let (packed_reply, packed_notice) = answer(
         &req,
         json!(2),
         &mut viewer,
@@ -345,8 +347,10 @@ async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
         Some(&desktop),
         false,
         mcp_wire::ProtocolEra::Modern,
+        None,
     )
     .await;
+    assert!(packed_notice.is_none());
     let packed_names = tool_names(packed_reply);
     let expected_default = if desktop.browser.is_some() {
         vec!["apps", "computer", "browser"]
@@ -361,8 +365,8 @@ async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
 
     // Explicitly verify policy-disabled browser packed surface.
     desktop.browser = None;
-    let no_browser_tools = tools(Some(&desktop));
-    let no_browser_reply = answer(
+    let no_browser_tools = tools(Some(&desktop), false);
+    let (no_browser_reply, no_browser_notice) = answer(
         &req,
         json!(3),
         &mut viewer,
@@ -370,9 +374,475 @@ async fn ff2_default_packed_mcp_tool_surface_is_strictly_bounded() {
         Some(&desktop),
         false,
         mcp_wire::ProtocolEra::Modern,
+        None,
     )
     .await;
+    assert!(no_browser_notice.is_none());
     assert_eq!(tool_names(no_browser_reply), vec!["apps", "computer"]);
 
     sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
+    let sdk = crate::sdk_adapter::host_driver();
+    let desktop = Desktop::load(sdk.clone()).await.unwrap();
+    let (_publisher, mut viewer) = preview::channel();
+    let list_req: Request =
+        serde_json::from_value(json!({"jsonrpc":"2.0","method":"tools/list","id":1})).unwrap();
+
+    // Default (`copilot == false`) must NOT expose `overlay`.
+    let default_tools = tools(Some(&desktop), false);
+    let (default_reply, _) = answer(
+        &list_req,
+        json!(1),
+        &mut viewer,
+        &default_tools,
+        Some(&desktop),
+        false,
+        mcp_wire::ProtocolEra::Modern,
+        None,
+    )
+    .await;
+    let default_val = serde_json::to_value(&default_reply).unwrap();
+    assert!(default_val["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != "overlay"));
+
+    // Co-pilot (`copilot == true`) exposes `overlay` with a valid JSON Schema
+    // and advertises its takeover hook capability on discovery.
+    let copilot_tools = tools(Some(&desktop), true);
+    let (copilot_reply, _) = answer(
+        &list_req,
+        json!(2),
+        &mut viewer,
+        &copilot_tools,
+        Some(&desktop),
+        false,
+        mcp_wire::ProtocolEra::Modern,
+        Some((
+            TakeoverHookCapability::EventDriven,
+            ActuationProfile::Balanced,
+        )),
+    )
+    .await;
+    let copilot_val = serde_json::to_value(&copilot_reply).unwrap();
+    let overlay_entry = copilot_val["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "overlay")
+        .expect("copilot tools/list must include overlay");
+    let validator = jsonschema::validator_for(&overlay_entry["inputSchema"]).unwrap();
+    assert!(validator.is_valid(&json!({"mode":"guide","clear":true})));
+
+    let init_req: Request =
+        serde_json::from_value(json!({"jsonrpc":"2.0","method":"initialize","id":3})).unwrap();
+    let (init_reply, _) = answer(
+        &init_req,
+        json!(3),
+        &mut viewer,
+        &copilot_tools,
+        Some(&desktop),
+        false,
+        mcp_wire::ProtocolEra::Legacy,
+        Some((
+            TakeoverHookCapability::EventDriven,
+            ActuationProfile::Balanced,
+        )),
+    )
+    .await;
+    let init_val = serde_json::to_value(&init_reply).unwrap();
+    assert_eq!(
+        init_val["result"]["capabilities"]["experimental"]["ai.cua/copilot"]["takeover_hook"],
+        "event_driven"
+    );
+    assert_eq!(
+        init_val["result"]["capabilities"]["experimental"]["ai.cua/copilot"]["actuation_profile"],
+        "balanced"
+    );
+
+    // End-to-end Guide-mode hard lock and QAS-6 Wayland fast-profile gate.
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::unbound()),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    live.takeover_capability = TakeoverHookCapability::Unavailable {
+        reason: "wayland_no_global_input_hook",
+    };
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(16 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    for req in [
+        json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"overlay","arguments":{"mode":"guide"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"computer","arguments":{"view":1,"actions":[{"click":{"point":[10,10]}}]}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"computer","arguments":{"view":1,"actions":[{"type":{"row":0,"value":"abc"}},{"key":"enter"}]}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"computer","arguments":{"actuation_profile":"fast"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"overlay","arguments":{"mode":"act"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"computer","arguments":{"view":1,"actions":[{"key":"enter"}]}}}),
+    ] {
+        tx.send(serde_json::from_value(req)).await.unwrap();
+    }
+    drop(tx);
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+        let mut replies = Vec::new();
+        while let Some(record) = input.receive().await.unwrap() {
+            if let Event::Reply(val) = record.message {
+                replies.push(val);
+            }
+        }
+        replies
+    };
+    let (_, replies) = tokio::time::timeout(Duration::from_secs(5), tokio::join!(actor, client))
+        .await
+        .expect("guide-mode test timed out");
+
+    let by_id = |id: u64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply id {id}"))
+    };
+
+    // id 2: overlay switches to guide mode.
+    let guide_on = by_id(2);
+    assert_eq!(guide_on["result"]["isError"], false);
+    let guide_payload: Value =
+        serde_json::from_str(guide_on["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(guide_payload["mode"], "guide");
+
+    // id 3 & 4: OS input actions blocked with `guide_mode_input_blocked`, 0 attempted.
+    for (id, requested) in [(3, 1u64), (4, 2u64)] {
+        let blocked = by_id(id);
+        assert_eq!(blocked["result"]["isError"], true);
+        let meta = &blocked["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta["error"]["code"], "guide_mode_input_blocked");
+        assert_eq!(meta["requested"], requested);
+        assert_eq!(meta["attempted"], 0);
+        assert_eq!(meta["unattempted"], requested);
+        assert!(blocked["result"]["content"]
+            .to_string()
+            .contains("guide_mode_input_blocked"));
+    }
+
+    // id 5: QAS-6 Wayland Unavailable refuses `fast` actuation profile.
+    let fast_refused = by_id(5);
+    assert_eq!(fast_refused["result"]["isError"], true);
+    assert_eq!(
+        fast_refused["result"]["_meta"]["ai.cua/live"]["error"]["code"],
+        "fast_profile_requires_takeover_hook"
+    );
+
+    // id 6: overlay switches back to act mode.
+    let act_on = by_id(6);
+    assert_eq!(act_on["result"]["isError"], false);
+    let act_payload: Value =
+        serde_json::from_str(act_on["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(act_payload["mode"], "act");
+
+    // id 7: after switching back to `act`, guide_mode_input_blocked no longer fires.
+    let after_act = by_id(7);
+    assert_ne!(
+        after_act["result"]["_meta"]["ai.cua/live"]["error"]["code"],
+        "guide_mode_input_blocked"
+    );
+
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_takeover_pauses_turn_emits_interrupt_and_keeps_session_alive() {
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::unbound()),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    live.takeover_capability = TakeoverHookCapability::EventDriven;
+
+    let (tx, rx) = mpsc::channel(16);
+    let (human_tx, human_rx) = mpsc::channel(16);
+    let takeover = TakeoverRuntime::for_test(TakeoverArbiter::with_defaults(), human_rx);
+    let (read, writer) = tokio::io::duplex(16 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, Some(takeover))
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        // 1. Initialize session.
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        let init = input.receive().await.unwrap().unwrap();
+        assert!(matches!(init.message, Event::Reply(v) if v["id"] == 1));
+
+        // 2. Inject real human pointer move (>= 8 px threshold) for the next turn.
+        let t0 = monotonic_now_us();
+        human_tx
+            .send(HumanInputEvent::PointerMove {
+                x: 100.0,
+                y: 100.0,
+                monotonic_us: t0,
+            })
+            .await
+            .unwrap();
+        human_tx
+            .send(HumanInputEvent::PointerMove {
+                x: 112.0,
+                y: 100.0,
+                monotonic_us: t0,
+            })
+            .await
+            .unwrap();
+
+        // Start a multi-action computer turn; takeover must interrupt before actions run.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0",
+            "method":"tools/call",
+            "id":2,
+            "params":{
+                "name":"computer",
+                "arguments":{"view":1,"actions":[{"key":"tab"},{"key":"enter"}]}
+            }
+        })))
+        .await
+        .unwrap();
+
+        let interrupt_rec = input.receive().await.unwrap().unwrap();
+        let Event::Notice(notice) = interrupt_rec.message else {
+            panic!("expected notifications/cua/interrupt notice before reply");
+        };
+        assert_eq!(notice["method"], "notifications/cua/interrupt");
+        assert_eq!(notice["params"]["reason"], "user_takeover");
+        assert_eq!(notice["params"]["trigger"], "pointer_move");
+        assert_eq!(notice["params"]["session_state"], "paused_by_user");
+        assert_eq!(notice["params"]["unattempted_actions"], 2);
+
+        let turn_rec = input.receive().await.unwrap().unwrap();
+        let Event::Reply(turn_reply) = turn_rec.message else {
+            panic!("expected partial receipt reply for interrupted turn");
+        };
+        assert_eq!(turn_reply["id"], 2);
+        assert_eq!(turn_reply["result"]["isError"], true);
+        let meta = &turn_reply["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta["error"]["code"], "user_takeover");
+        assert_eq!(meta["unattempted"], 2);
+        let outcome = &meta["timeline"]["outcome"];
+        assert_eq!(outcome["user_takeover_triggered"], true);
+        assert!(outcome["takeover_latency_us"].is_u64());
+
+        // 3. Session must remain open and accept follow-up live-steering calls.
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"ping","id":3}),
+        ))
+        .await
+        .unwrap();
+        let ping_rec = input.receive().await.unwrap().unwrap();
+        assert!(matches!(ping_rec.message, Event::Reply(v) if v["id"] == 3));
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0",
+            "method":"tools/call",
+            "id":4,
+            "params":{"name":"overlay","arguments":{"mode":"guide"}}
+        })))
+        .await
+        .unwrap();
+        let steer_rec = input.receive().await.unwrap().unwrap();
+        let Event::Reply(steer_reply) = steer_rec.message else {
+            panic!("expected live-steering overlay reply");
+        };
+        assert_eq!(steer_reply["id"], 4);
+        assert_eq!(steer_reply["result"]["isError"], false);
+        let overlay_out: Value =
+            serde_json::from_str(steer_reply["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(overlay_out["mode"], "guide");
+
+        drop(tx);
+        drop(human_tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), tokio::join!(actor, client))
+        .await
+        .expect("user_takeover test timed out");
+    assert!(!matches!(live.state, super::super::State::Stopped));
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscriptions_listen_2026_07_28_and_legacy_resources_subscribe_coexist() {
+    let (publisher, mut viewer) = preview::channel();
+    let tools_val = tools(None, true);
+
+    // 1. Legacy 2025-06-18 `resources/subscribe` works and sets demand.subscribed.
+    let legacy_sub: Request = serde_json::from_value(json!({
+        "jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":preview::URI}
+    }))
+    .unwrap();
+    let (reply, notice) = answer(
+        &legacy_sub,
+        json!(1),
+        &mut viewer,
+        &tools_val,
+        None,
+        false,
+        mcp_wire::ProtocolEra::Legacy,
+        None,
+    )
+    .await;
+    assert!(notice.is_none());
+    assert_eq!(serde_json::to_value(&reply).unwrap()["result"], json!({}));
+    assert!(publisher.demand.borrow().subscribed);
+
+    // 2. Modern 2026-07-28 `subscriptions/listen` (array form) emits acknowledged
+    //    notification with subscriptionId and coexists with legacy subscription.
+    let modern_array_sub: Request = serde_json::from_value(json!({
+        "jsonrpc":"2.0",
+        "id":"sub-1",
+        "method":"subscriptions/listen",
+        "params":{
+            "notifications":["notifications/resources/updated","notifications/cua/interrupt"]
+        }
+    }))
+    .unwrap();
+    let (reply, notice) = answer(
+        &modern_array_sub,
+        json!("sub-1"),
+        &mut viewer,
+        &tools_val,
+        None,
+        false,
+        mcp_wire::ProtocolEra::Modern,
+        Some((
+            TakeoverHookCapability::EventDriven,
+            ActuationProfile::Balanced,
+        )),
+    )
+    .await;
+    let ack = notice.expect("subscriptions/listen must emit acknowledged notice");
+    assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+    assert_eq!(
+        ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        "sub-1"
+    );
+    assert_eq!(
+        ack["params"]["notifications"],
+        json!(["notifications/resources/updated", "notifications/cua/interrupt"])
+    );
+    let reply_val = serde_json::to_value(&reply).unwrap();
+    assert_eq!(
+        reply_val["result"]["io.modelcontextprotocol/subscriptionId"],
+        "sub-1"
+    );
+
+    // 3. Modern 2026-07-28 `subscriptions/listen` (SubscriptionFilter object form).
+    let modern_filter_sub: Request = serde_json::from_value(json!({
+        "jsonrpc":"2.0",
+        "id":"sub-2",
+        "method":"subscriptions/listen",
+        "params":{
+            "notifications":{"resourceSubscriptions":[preview::URI]}
+        }
+    }))
+    .unwrap();
+    let (_reply2, notice2) = answer(
+        &modern_filter_sub,
+        json!("sub-2"),
+        &mut viewer,
+        &tools_val,
+        None,
+        false,
+        mcp_wire::ProtocolEra::Modern,
+        Some((
+            TakeoverHookCapability::EventDriven,
+            ActuationProfile::Balanced,
+        )),
+    )
+    .await;
+    let ack2 = notice2.expect("filter subscriptions/listen must emit acknowledged notice");
+    assert_eq!(
+        ack2["params"]["notifications"]["resourceSubscriptions"],
+        json!([preview::URI])
+    );
+
+    // 4. Legacy `resources/unsubscribe` must NOT drop preview demand while modern
+    //    `subscriptions/listen` subscriptions remain active.
+    let legacy_unsub: Request = serde_json::from_value(json!({
+        "jsonrpc":"2.0","id":2,"method":"resources/unsubscribe","params":{"uri":preview::URI}
+    }))
+    .unwrap();
+    let (_unsub_reply, _) = answer(
+        &legacy_unsub,
+        json!(2),
+        &mut viewer,
+        &tools_val,
+        None,
+        false,
+        mcp_wire::ProtocolEra::Legacy,
+        None,
+    )
+    .await;
+    assert!(publisher.demand.borrow().subscribed);
+
+    // 5. Cancelling both modern subscriptions drops preview demand cleanly.
+    for (req_id, sub_id, still_subscribed) in [(3, "sub-1", true), (4, "sub-2", false)] {
+        let cancel: Request = serde_json::from_value(json!({
+            "jsonrpc":"2.0",
+            "id":req_id,
+            "method":"subscriptions/cancel",
+            "params":{"io.modelcontextprotocol/subscriptionId":sub_id}
+        }))
+        .unwrap();
+        let (cancel_reply, cancel_notice) = answer(
+            &cancel,
+            json!(req_id),
+            &mut viewer,
+            &tools_val,
+            None,
+            false,
+            mcp_wire::ProtocolEra::Modern,
+            None,
+        )
+        .await;
+        assert!(cancel_notice.is_none());
+        assert_eq!(
+            serde_json::to_value(&cancel_reply).unwrap()["result"]["cancelled"],
+            true
+        );
+        assert_eq!(publisher.demand.borrow().subscribed, still_subscribed);
+    }
 }

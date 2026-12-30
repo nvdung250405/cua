@@ -6,7 +6,91 @@
 //! tests them. Input, capture and accessibility stay in the native SDK;
 //! capture backends are in `source` and process identity in `target`.
 
+use cua_driver_contract::Platform;
+use cua_driver_core::user_takeover::{HumanInputEvent, KillSwitchChord, TakeoverHookCapability};
 use std::time::Duration;
+
+/// Compiled target platform matching [`cua_driver_contract::Platform`].
+pub const fn contract_platform() -> Platform {
+    #[cfg(target_os = "macos")]
+    {
+        Platform::Macos
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Platform::Windows
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Platform::Linux
+    }
+}
+
+/// Whether this OS session supports native overlay capture exclusion.
+pub fn supports_overlay_capture_exclusion() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !platform_linux::wayland::is_wayland()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Opaque handle keeping a platform's global human-input takeover hook alive
+/// until dropped (only constructed under `--profile copilot`).
+pub struct TakeoverHookHandle {
+    #[cfg(target_os = "windows")]
+    _inner: platform_windows::input::takeover_hook::TakeoverHookHandle,
+    #[cfg(target_os = "macos")]
+    _inner: platform_macos::input::takeover_hook::TakeoverHookHandle,
+    #[cfg(target_os = "linux")]
+    _inner: platform_linux::input::takeover_hook::TakeoverHookHandle,
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    _inner: (),
+}
+
+/// Start the OS-level human-input takeover hook for `--profile copilot`.
+///
+/// Must NEVER be called on the default `turn-based` surface (`grant.copilot == false`).
+pub fn start_takeover_hook(
+    kill_switch: KillSwitchChord,
+    tx: std::sync::mpsc::SyncSender<HumanInputEvent>,
+) -> (TakeoverHookCapability, Option<TakeoverHookHandle>) {
+    #[cfg(target_os = "windows")]
+    {
+        let (cap, handle) =
+            platform_windows::input::takeover_hook::start_takeover_hook(kill_switch, tx);
+        (cap, handle.map(|_inner| TakeoverHookHandle { _inner }))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (cap, handle) =
+            platform_macos::input::takeover_hook::start_takeover_hook(kill_switch, tx);
+        (cap, handle.map(|_inner| TakeoverHookHandle { _inner }))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (cap, handle) =
+            platform_linux::input::takeover_hook::start_takeover_hook(kill_switch, tx);
+        (cap, handle.map(|_inner| TakeoverHookHandle { _inner }))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (kill_switch, tx);
+        (
+            TakeoverHookCapability::Unavailable {
+                reason: "unsupported_os",
+            },
+            None,
+        )
+    }
+}
 
 /// The modifier of application shortcuts.
 pub const PRIMARY: &str = if cfg!(target_os = "macos") {

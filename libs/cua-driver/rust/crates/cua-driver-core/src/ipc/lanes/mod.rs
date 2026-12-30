@@ -60,6 +60,10 @@ pub struct LiveGrant {
     pub allow_foreground: bool,
     #[serde(skip_serializing_if = "ImageDefaults::is_empty")]
     pub image: ImageDefaults,
+    /// Co-pilot profile: exposes the `overlay` tool, Guide mode hard-lock,
+    /// and OS-level human-input user-takeover arbitration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copilot: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

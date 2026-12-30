@@ -153,9 +153,27 @@ impl Journal {
             self.outcome.dropped_preview_frames.saturating_add(dropped);
     }
 
-    #[allow(dead_code)]
     pub fn outcome_mut(&mut self) -> &mut LiveOutcomeMeta {
         &mut self.outcome
+    }
+
+    pub fn set_profile(&mut self, profile: LiveProfile) {
+        self.profile = profile;
+    }
+
+    pub fn unattempted(&self) -> usize {
+        self.requested.saturating_sub(self.steps.len())
+    }
+
+    /// Record a static, zero-PII structured error code inside `_meta["ai.cua/live"]["error"]`.
+    pub fn set_error_code(&mut self, code: &'static str) {
+        self.browser_error
+            .get_or_insert_with(|| json!({"code": code}));
+    }
+
+    #[cfg(test)]
+    pub fn set_telemetry_path_override(&mut self, path: Option<PathBuf>) {
+        self.telemetry_path_override = Some(path);
     }
 
     fn resolve_sink_path(&self) -> Option<PathBuf> {
