@@ -482,19 +482,6 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
     let (read, writer) = tokio::io::duplex(16 * 1024);
     let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
 
-    for req in [
-        json!({"jsonrpc":"2.0","method":"initialize","id":1}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"overlay","arguments":{"mode":"guide"}}}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"computer","arguments":{"view":1,"actions":[{"click":{"point":[10,10]}}]}}}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"computer","arguments":{"view":1,"actions":[{"type":{"row":0,"value":"abc"}},{"key":"enter"}]}}}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"computer","arguments":{"actuation_profile":"fast"}}}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"overlay","arguments":{"mode":"act"}}}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"computer","arguments":{"view":1,"actions":[{"key":"enter"}]}}}),
-    ] {
-        tx.send(serde_json::from_value(req)).await.unwrap();
-    }
-    drop(tx);
-
     let actor = async {
         requests_with_takeover(&mut live, viewer, &out, None, rx, None)
             .await
@@ -504,11 +491,24 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
     let client = async {
         let mut input = Receiver::new(BufReader::new(read));
         let mut replies = Vec::new();
-        while let Some(record) = input.receive().await.unwrap() {
-            if let Event::Reply(val) = record.message {
-                replies.push(val);
-            }
+        for req in [
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"overlay","arguments":{"mode":"guide"}}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"computer","arguments":{"view":1,"actions":[{"click":{"point":[10,10]}}]}}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"computer","arguments":{"view":1,"actions":[{"type":{"row":0,"value":"abc"}},{"key":"enter"}]}}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"computer","arguments":{"actuation_profile":"fast"}}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"overlay","arguments":{"mode":"act"}}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"computer","arguments":{"view":1,"actions":[{"key":"enter"}]}}}),
+        ] {
+            tx.send(serde_json::from_value(req)).await.unwrap();
+            let record = input.receive().await.unwrap().expect("expected reply");
+            let Event::Reply(val) = record.message else {
+                panic!("expected reply message");
+            };
+            replies.push(val);
         }
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
         replies
     };
     let (_, replies) =
