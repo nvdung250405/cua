@@ -49,6 +49,7 @@ use cua_driver_core::policy_guard::{
     ActionContext, ActionRiskPolicyEngine, ControlMetadata, GuardDisposition, ProcessContext,
 };
 use cua_driver_core::user_takeover::TakeoverHookCapability;
+use cua_driver_core::window_state_view::{compute_tree_diff, TreeDiffOutcome};
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
@@ -293,6 +294,33 @@ enum State {
     Stopped,
 }
 
+struct A11yBaseline {
+    pid: u32,
+    window_id: u64,
+    query: Option<String>,
+    view_id: u64,
+    snapshot_id: Option<String>,
+    ui_tree_revision: Option<u64>,
+    raw_markdown: String,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObserveOptions<'a> {
+    query: Option<&'a str>,
+    image_only: bool,
+    a11y_diff: Option<bool>,
+}
+
+impl<'a> ObserveOptions<'a> {
+    fn from_turn(turn: &'a Turn) -> Self {
+        Self {
+            query: turn.query.as_deref(),
+            image_only: turn.image_only,
+            a11y_diff: turn.a11y_diff,
+        }
+    }
+}
+
 struct Live {
     preview: preview::Publisher,
     driver: Driver,
@@ -313,6 +341,7 @@ struct Live {
     policy_engine: ActionRiskPolicyEngine,
     review_tx: Option<tokio::sync::mpsc::Sender<ReviewRequest>>,
     process_name: Option<String>,
+    a11y_baseline: Option<A11yBaseline>,
     #[cfg(test)]
     review_timeout_override: Option<Duration>,
     #[cfg(feature = "experimental-realtime")]
@@ -752,6 +781,7 @@ impl Live {
         }
         self.windows.clear();
         self.process_name = None;
+        self.a11y_baseline = None;
         // A Stop that interrupted a turn dropped its watch without waiting.
         self.preview.latest.send_replace(None);
         self.preview.state.send_replace(None);
@@ -1075,7 +1105,14 @@ impl Live {
         };
         let mut camera = camera.take().context("window watch closed")?;
         match self
-            .observe(id, result, data, &mut camera, turn.image_only, log)
+            .observe(
+                id,
+                result,
+                data,
+                &mut camera,
+                ObserveOptions::from_turn(&turn),
+                log,
+            )
             .await
         {
             Ok(view) => Ok(Some((view, camera))),
@@ -1632,7 +1669,7 @@ impl Live {
         r: ToolResult,
         data: Value,
         camera: &mut Camera,
-        image_only: bool,
+        options: ObserveOptions<'_>,
         log: &mut Journal,
     ) -> Result<View> {
         let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
@@ -1651,26 +1688,10 @@ impl Live {
         } else {
             None
         };
-        let (tree, partial) = if image_only {
-            (
-                "Image only. Observe with {} for numbered controls.".to_owned(),
-                false,
-            )
-        } else {
-            let raw = data["tree_markdown"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&r.text);
-            let (text, truncated) = context::compact(raw, &data["elements"]);
-            (
-                text,
-                truncated || data["degraded"] == true || data["truncated"] == true,
-            )
-        };
         let view = View {
             pid: self.driver.target.pid,
             rows: program::rows(&data),
-            element_frames: if image_only {
+            element_frames: if options.image_only {
                 BTreeMap::new()
             } else {
                 program::element_frames(&data)
@@ -1679,17 +1700,141 @@ impl Live {
             window: id,
             // Some SDKs preserve an earlier snapshot on a capture-only
             // read. It cannot supply rows for an image-only live view.
-            snapshot: if image_only {
+            snapshot: if options.image_only {
                 None
             } else {
                 data["snapshot_id"].as_str().map(str::to_owned)
             },
+            ui_tree_revision: if options.image_only {
+                None
+            } else {
+                data["ui_tree_revision"].as_u64()
+            },
             pixels,
             bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
         };
+        let (tree, diff_header, partial) = if options.image_only {
+            self.a11y_baseline = None;
+            (
+                "Image only. Observe with {} for numbered controls.".to_owned(),
+                String::new(),
+                false,
+            )
+        } else {
+            let raw = data["tree_markdown"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&r.text);
+            let degraded = data["degraded"] == true;
+            let data_truncated = data["truncated"] == true;
+            let (full_tree, full_truncated) = context::compact(raw, &data["elements"]);
+            let partial = full_truncated || degraded || data_truncated;
+
+            if degraded || raw.trim().is_empty() {
+                self.a11y_baseline = None;
+                (full_tree, String::new(), partial)
+            } else {
+                let diff_enabled = options.a11y_diff.unwrap_or(self.copilot);
+                let (rendered_tree, header) = match self.a11y_baseline.as_ref().filter(|b| {
+                    diff_enabled
+                        && b.pid == view.pid
+                        && b.window_id == view.window
+                        && b.query.as_deref() == options.query
+                }) {
+                    Some(baseline) => {
+                        let since_label = match baseline.snapshot_id.as_deref() {
+                            Some(snap) => format!("view {} ({snap})", baseline.view_id),
+                            None => format!("view {}", baseline.view_id),
+                        };
+                        let rev_suffix = view
+                            .ui_tree_revision
+                            .map(|rev| format!(", rev={rev}"))
+                            .unwrap_or_default();
+                        let full_chars = full_tree.chars().count();
+
+                        if baseline
+                            .ui_tree_revision
+                            .zip(view.ui_tree_revision)
+                            .is_some_and(|(old_rev, new_rev)| old_rev == new_rev)
+                            && baseline.raw_markdown == raw
+                        {
+                            let new_id = view.snapshot.as_deref().unwrap_or("the new snapshot");
+                            let no_change = format!(
+                                "no change since {since_label}. Rows and indices are as before; use snapshot_id {new_id} in element_tokens ({new_id}:N)."
+                            );
+                            if no_change.chars().count() < full_chars {
+                                (
+                                    no_change,
+                                    format!(
+                                        " (no change since view {}{rev_suffix})",
+                                        baseline.view_id
+                                    ),
+                                )
+                            } else {
+                                (full_tree, String::new())
+                            }
+                        } else {
+                            match compute_tree_diff(
+                                &baseline.raw_markdown,
+                                raw,
+                                &since_label,
+                                view.snapshot.as_deref(),
+                            ) {
+                                TreeDiffOutcome::NoChange { rendered }
+                                    if rendered.chars().count() < full_chars =>
+                                {
+                                    (
+                                        rendered,
+                                        format!(
+                                            " (no change since view {}{rev_suffix})",
+                                            baseline.view_id
+                                        ),
+                                    )
+                                }
+                                TreeDiffOutcome::Diff { rendered, .. } => {
+                                    let (diff_text, diff_cut) = context::compact_diff(&rendered);
+                                    if !diff_cut
+                                        && diff_text.chars().count().saturating_mul(100)
+                                            <= full_chars.saturating_mul(60)
+                                    {
+                                        (
+                                            diff_text,
+                                            format!(
+                                                " (diff since view {}{rev_suffix})",
+                                                baseline.view_id
+                                            ),
+                                        )
+                                    } else {
+                                        (full_tree, String::new())
+                                    }
+                                }
+                                TreeDiffOutcome::NoChange { .. }
+                                | TreeDiffOutcome::Fallback { .. } => (full_tree, String::new()),
+                            }
+                        }
+                    }
+                    None => (full_tree, String::new()),
+                };
+
+                self.a11y_baseline = Some(A11yBaseline {
+                    pid: view.pid,
+                    window_id: view.window,
+                    query: options.query.map(str::to_owned),
+                    view_id: view.id,
+                    snapshot_id: view.snapshot.clone(),
+                    ui_tree_revision: view.ui_tree_revision,
+                    raw_markdown: raw.to_owned(),
+                });
+
+                (rendered_tree, header, partial)
+            }
+        };
         log.outcome_mut().overlay_exclusion_status =
             overlay::exclusion_status_from_capture(&data, &cursor_overlay::OVERLAY);
-        log.push(format!("Current view {} · window {id}\n{tree}", view.id));
+        log.push(format!(
+            "Current view {} · window {id}{diff_header}\n{tree}",
+            view.id
+        ));
         if partial && transient_gap(&r.images, &data) {
             log.push("Accessibility timed out before returning controls. Observe again with {} to refresh them.");
         } else if partial {
@@ -1759,6 +1904,7 @@ fn new_session_with_copilot(
         policy_engine: ActionRiskPolicyEngine::default_copilot(),
         review_tx: None,
         process_name: None,
+        a11y_baseline: None,
         #[cfg(test)]
         review_timeout_override: None,
         #[cfg(feature = "experimental-realtime")]

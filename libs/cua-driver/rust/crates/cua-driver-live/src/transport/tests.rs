@@ -1524,3 +1524,602 @@ async fn ff6a_review_pause_resolves_via_control_plane_rpc_on_wayland_and_headles
         .expect("ff6a rpc test timed out");
     sdk.shutdown().await.unwrap();
 }
+
+fn synthetic_a11y_observation(
+    pid: u32,
+    window_id: u64,
+    snapshot_id: &str,
+    ui_tree_revision: Option<u64>,
+    count: usize,
+    overrides: &[(usize, &str, &str)],
+) -> (cua_driver_sdk::ToolResult, Value) {
+    use cua_driver_sdk::{ImageContent, ToolResult};
+
+    let mut markdown = String::new();
+    let mut elements = Vec::with_capacity(count);
+    for i in 0..count {
+        let (role, default_label, default_val) = if i == 0 {
+            ("AXWindow", "Workspace".to_owned(), String::new())
+        } else if i == 3 {
+            ("AXButton", "Delete Permanently".to_owned(), String::new())
+        } else if i.is_multiple_of(3) {
+            ("AXTextField", format!("Field {i}"), format!("val-{i}"))
+        } else {
+            ("AXButton", format!("Control {i}"), String::new())
+        };
+        let (label, val) = overrides
+            .iter()
+            .find(|(idx, _, _)| *idx == i)
+            .map_or((default_label, default_val), |(_, l, v)| {
+                ((*l).to_owned(), (*v).to_owned())
+            });
+
+        if i == 0 {
+            markdown.push_str(&format!("- [0] {role} \"{label}\"\n"));
+        } else if !val.is_empty() {
+            markdown.push_str(&format!(
+                "  - [{i}] {role} \"{label}\" = \"{val}\" [id=el-{i}] [actions=[press,focus]]\n"
+            ));
+        } else {
+            markdown.push_str(&format!(
+                "  - [{i}] {role} \"{label}\" [id=el-{i}] [actions=[press,showContextMenu]]\n"
+            ));
+        }
+
+        elements.push(json!({
+            "element_index": i,
+            "element_token": format!("{snapshot_id}:{i}"),
+            "role": role,
+            "automation_id": format!("el-{i}"),
+            "label": label,
+            "frame": {
+                "x": 20.0 + (i as f64) * 2.0,
+                "y": 40.0 + (i as f64) * 24.0,
+                "w": 140.0,
+                "h": 28.0
+            }
+        }));
+    }
+
+    let mut data = json!({
+        "pid": pid,
+        "window_id": window_id,
+        "app_name": "Notes",
+        "snapshot_id": snapshot_id,
+        "screenshot_frame_valid": true,
+        "screenshot_width": 16,
+        "screenshot_height": 16,
+        "window_bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+        "tree_markdown": markdown,
+        "elements": elements,
+        "degraded": false
+    });
+    if let Some(rev) = ui_tree_revision {
+        data["ui_tree_revision"] = json!(rev);
+    }
+
+    let result = ToolResult {
+        text: "ok".into(),
+        images: vec![ImageContent {
+            mime_type: "image/png".into(),
+            data_base64: png(),
+        }],
+        structured_json: Some(data.to_string()),
+        is_error: false,
+        error_code: None,
+        action: None,
+        degraded: false,
+        raw_json: String::new(),
+    };
+    (result, data)
+}
+
+#[tokio::test]
+async fn a11y_diff_cuts_repeated_observation_context_by_at_least_65_percent() {
+    let pid = 4242;
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: None,
+    };
+    let (mut live, _viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let mut camera = super::super::camera::Camera::for_test(
+        9,
+        super::super::camera::Capture::default(),
+        live.preview.clone(),
+    );
+    let opts = super::super::ObserveOptions::default();
+
+    // Turn 1: full baseline on 120-element tree.
+    let (r1, d1) = synthetic_a11y_observation(pid, 9, "s00000001", Some(1), 120, &[]);
+    let mut log1 = Journal::new(0);
+    let view1 = live.observe(9, r1, d1, &mut camera, opts, &mut log1).await.unwrap();
+    assert_eq!(view1.ui_tree_revision, Some(1));
+    let t1 = log1.content[0]["text"].as_str().unwrap();
+    assert!(t1.starts_with("Current view 1 · window 9\n"));
+
+    // Turns 2..=5: 2 no-change observations (O(1) rev fast path + LCS no-change)
+    // and 2 small incremental edits (1 control, then 2 controls).
+    let repeated_turns: [(&str, Option<u64>, &[(usize, &str, &str)], &str); 4] = [
+        ("s00000002", Some(1), &[], " (no change since view 1, rev=1)"),
+        ("s00000003", Some(2), &[], " (no change since view 2, rev=2)"),
+        (
+            "s00000004",
+            Some(3),
+            &[(6, "Field 6", "updated-draft")],
+            " (diff since view 3, rev=3)",
+        ),
+        (
+            "s00000005",
+            Some(4),
+            &[
+                (6, "Field 6", "updated-draft"),
+                (12, "Field 12", "final-value"),
+                (15, "Field 15", "ready"),
+            ],
+            " (diff since view 4, rev=4)",
+        ),
+    ];
+
+    let mut diff_total_chars = 0usize;
+    let mut full_total_chars = 0usize;
+
+    for (idx, (snap, rev, overrides, expected_hdr)) in repeated_turns.into_iter().enumerate() {
+        let (res, data) = synthetic_a11y_observation(pid, 9, snap, rev, 120, overrides);
+        let raw = data["tree_markdown"].as_str().unwrap();
+        let (full_compact, _) = super::super::context::compact(raw, &data["elements"]);
+        full_total_chars += full_compact.chars().count();
+
+        let mut log = Journal::new(0);
+        let view = live
+            .observe(9, res, data, &mut camera, opts, &mut log)
+            .await
+            .unwrap();
+        assert_eq!(view.id, (idx + 2) as u64);
+        assert_eq!(view.ui_tree_revision, rev);
+
+        let block = log.content[0]["text"].as_str().unwrap();
+        let (header, body) = block.split_once('\n').expect("header + body");
+        assert_eq!(
+            header,
+            format!("Current view {} · window 9{expected_hdr}", view.id)
+        );
+        assert!(!body.contains("actions=["));
+        if idx == 2 {
+            assert!(body.contains("~ [6] AXTextField \"Field 6\" = \"updated-draft\""));
+        } else if idx == 3 {
+            assert!(body.contains("~ [12] AXTextField \"Field 12\" = \"final-value\""));
+            assert!(body.contains("~ [15] AXTextField \"Field 15\" = \"ready\""));
+            assert!(!body.contains("updated-draft"));
+        } else {
+            assert!(body.contains(&format!("{snap}:N")));
+        }
+        diff_total_chars += body.chars().count();
+    }
+
+    assert!(full_total_chars > 0);
+    assert!(
+        diff_total_chars * 100 <= full_total_chars * 35,
+        "expected >= 65% A11y context reduction across 4 repeated turns, got diff={diff_total_chars} vs full={full_total_chars}"
+    );
+
+    camera.close().await;
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a11y_diff_preserves_rows_element_frames_and_overlay_tokens() {
+    use cua_driver_contract::OverlayAnchor;
+    use cua_driver_core::live_telemetry::RiskTier;
+    use cua_driver_core::policy_guard::{
+        ActionContext, ActionKind, ControlMetadata, GuardDisposition, ProcessContext,
+    };
+    use cursor_overlay::AnchorResolution;
+
+    let pid = 4242;
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: None,
+    };
+    let (mut live, _viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let mut camera = super::super::camera::Camera::for_test(
+        9,
+        super::super::camera::Capture::default(),
+        live.preview.clone(),
+    );
+    let opts = super::super::ObserveOptions::default();
+
+    // Turn 1: full baseline.
+    let (r1, d1) = synthetic_a11y_observation(pid, 9, "s00000010", Some(1), 40, &[]);
+    let mut log1 = Journal::new(0);
+    let view1 = live
+        .observe(9, r1, d1, &mut camera, opts, &mut log1)
+        .await
+        .unwrap();
+    assert_eq!(view1.id, 1);
+
+    // Turn 2: NoChange with new snapshot_id.
+    let (r2, d2) = synthetic_a11y_observation(pid, 9, "s00000011", Some(1), 40, &[]);
+    let mut log2 = Journal::new(0);
+    let view2 = live
+        .observe(9, r2, d2.clone(), &mut camera, opts, &mut log2)
+        .await
+        .unwrap();
+    let text2 = log2.content[0]["text"].as_str().unwrap();
+    assert!(text2.contains(" (no change since view 1, rev=1)\n"));
+    assert!(text2.contains("s00000011:N"));
+
+    // Turn 3: Diff changing row 6 only; row 3 ("Delete Permanently") is unchanged.
+    let (r3, d3) = synthetic_a11y_observation(
+        pid,
+        9,
+        "s00000012",
+        Some(2),
+        40,
+        &[(6, "Field 6", "edited-text")],
+    );
+    let mut log3 = Journal::new(0);
+    let view3 = live
+        .observe(9, r3, d3.clone(), &mut camera, opts, &mut log3)
+        .await
+        .unwrap();
+    let text3 = log3.content[0]["text"].as_str().unwrap();
+    assert!(text3.contains(" (diff since view 2, rev=2)\n"));
+    assert!(text3.contains("~ [6] AXTextField \"Field 6\" = \"edited-text\""));
+    assert!(!text3.contains("Delete Permanently"));
+
+    let expected_rect = [26.0, 112.0, 140.0, 28.0];
+    for (view, snap, fresh) in [(&view2, "s00000011", &d2), (&view3, "s00000012", &d3)] {
+        assert_eq!(view.snapshot.as_deref(), Some(snap));
+        let row3 = view.row_by_index(3).expect("row 3 must remain indexed");
+        assert_eq!(row3.label(), Some("Delete Permanently"));
+        assert_eq!(row3.role(), "AXButton");
+        view.check_row(3, fresh).unwrap();
+
+        let anchor = OverlayAnchor::ElementToken {
+            element_token: format!("{snap}:3"),
+        };
+        assert_eq!(
+            overlay::resolve_anchor(&anchor, &view.element_frames),
+            AnchorResolution::Resolved(expected_rect)
+        );
+
+        let eval = live.policy_engine.evaluate(&ActionContext {
+            action: ActionKind::Click,
+            control: ControlMetadata {
+                label: row3.label(),
+                role: Some(row3.role()),
+                automation_id: row3.automation_id(),
+                menu_path: &[],
+                key_or_shortcut: None,
+                is_password: false,
+            },
+            process: ProcessContext::default(),
+            is_blind_pixel_action: false,
+        });
+        assert_eq!(eval.risk_tier, RiskTier::IrreversibleWrite);
+        assert!(matches!(
+            eval.disposition,
+            GuardDisposition::RequireReview { .. }
+        ));
+    }
+
+    camera.close().await;
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a11y_diff_falls_back_cleanly_on_window_query_degraded_and_major_change() {
+    let pid = 4242;
+    let sdk = crate::sdk_adapter::host_driver();
+    let make_driver = || super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: None,
+    };
+    let (mut live, _viewer) = super::super::new_session_with_copilot(make_driver(), true, true);
+    let mut cam9 = super::super::camera::Camera::for_test(
+        9,
+        super::super::camera::Capture::default(),
+        live.preview.clone(),
+    );
+    let mut cam10 = super::super::camera::Camera::for_test(
+        10,
+        super::super::camera::Capture::default(),
+        live.preview.clone(),
+    );
+    let default_opts = super::super::ObserveOptions::default();
+
+    // Baseline on window 9, query None.
+    let (r1, d1) = synthetic_a11y_observation(pid, 9, "s00000100", Some(1), 30, &[]);
+    let mut log1 = Journal::new(0);
+    live.observe(9, r1, d1, &mut cam9, default_opts, &mut log1)
+        .await
+        .unwrap();
+
+    // Sanity check: same window + same query emits no-change diff.
+    let (r2, d2) = synthetic_a11y_observation(pid, 9, "s00000101", Some(1), 30, &[]);
+    let mut log2 = Journal::new(0);
+    live.observe(9, r2, d2, &mut cam9, default_opts, &mut log2)
+        .await
+        .unwrap();
+    assert!(log2.content[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Current view 2 · window 9 (no change since view 1, rev=1)\n"));
+
+    // (a) Switching window_id (9 -> 10) falls back to full tree.
+    let (ra, da) = synthetic_a11y_observation(pid, 10, "s00000102", Some(1), 30, &[]);
+    let (full_a, _) =
+        super::super::context::compact(da["tree_markdown"].as_str().unwrap(), &da["elements"]);
+    let mut log_a = Journal::new(0);
+    live.observe(10, ra, da, &mut cam10, default_opts, &mut log_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        log_a.content[0]["text"].as_str().unwrap(),
+        format!("Current view 3 · window 10\n{full_a}")
+    );
+
+    // (b) Changing query (None -> Some("Field")) falls back to full tree.
+    let (rb, db) = synthetic_a11y_observation(pid, 10, "s00000103", Some(1), 30, &[]);
+    let (full_b, _) =
+        super::super::context::compact(db["tree_markdown"].as_str().unwrap(), &db["elements"]);
+    let query_opts = super::super::ObserveOptions {
+        query: Some("Field"),
+        ..super::super::ObserveOptions::default()
+    };
+    let mut log_b = Journal::new(0);
+    live.observe(10, rb, db, &mut cam10, query_opts, &mut log_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        log_b.content[0]["text"].as_str().unwrap(),
+        format!("Current view 4 · window 10\n{full_b}")
+    );
+
+    // (c) Degraded snapshot clears baseline and prevents a false no-change on recovery.
+    let (mut rc, mut dc) = synthetic_a11y_observation(pid, 10, "s00000104", Some(1), 30, &[]);
+    dc["degraded"] = json!(true);
+    rc.degraded = true;
+    rc.structured_json = Some(dc.to_string());
+    let (full_c, _) =
+        super::super::context::compact(dc["tree_markdown"].as_str().unwrap(), &dc["elements"]);
+    let mut log_c = Journal::new(0);
+    live.observe(10, rc, dc, &mut cam10, query_opts, &mut log_c)
+        .await
+        .unwrap();
+    assert_eq!(
+        log_c.content[0]["text"].as_str().unwrap(),
+        format!("Current view 5 · window 10\n{full_c}")
+    );
+    assert!(live.a11y_baseline.is_none());
+
+    let (rc_next, dc_next) = synthetic_a11y_observation(pid, 10, "s00000105", Some(1), 30, &[]);
+    let (full_c_next, _) = super::super::context::compact(
+        dc_next["tree_markdown"].as_str().unwrap(),
+        &dc_next["elements"],
+    );
+    let mut log_c_next = Journal::new(0);
+    live.observe(10, rc_next, dc_next, &mut cam10, query_opts, &mut log_c_next)
+        .await
+        .unwrap();
+    assert_eq!(
+        log_c_next.content[0]["text"].as_str().unwrap(),
+        format!("Current view 6 · window 10\n{full_c_next}")
+    );
+
+    // (d) > 60% of rows rewritten falls back to full tree.
+    let rewritten_labels: Vec<(usize, String)> =
+        (0..30).map(|i| (i, format!("Rewritten {i}"))).collect();
+    let rewritten_refs: Vec<(usize, &str, &str)> = rewritten_labels
+        .iter()
+        .map(|(i, label)| (*i, label.as_str(), "new"))
+        .collect();
+    let (rd, dd) = synthetic_a11y_observation(pid, 10, "s00000106", Some(2), 30, &rewritten_refs);
+    let (full_d, _) =
+        super::super::context::compact(dd["tree_markdown"].as_str().unwrap(), &dd["elements"]);
+    let mut log_d = Journal::new(0);
+    live.observe(10, rd, dd, &mut cam10, query_opts, &mut log_d)
+        .await
+        .unwrap();
+    assert_eq!(
+        log_d.content[0]["text"].as_str().unwrap(),
+        format!("Current view 7 · window 10\n{full_d}")
+    );
+
+    // (e) Default turn-based (`copilot == false && a11y_diff == None`) stays full byte-for-byte,
+    // while explicit `a11y_diff: Some(true)` opts in and `a11y_diff: Some(false)` forces full.
+    let (mut turn_live, _turn_viewer) =
+        super::super::new_session_with_copilot(make_driver(), true, false);
+    let mut turn_cam = super::super::camera::Camera::for_test(
+        9,
+        super::super::camera::Capture::default(),
+        turn_live.preview.clone(),
+    );
+    for (view_num, snap) in [(1u64, "s00000200"), (2u64, "s00000201")] {
+        let (re, de) = synthetic_a11y_observation(pid, 9, snap, Some(1), 30, &[]);
+        let (full_e, _) =
+            super::super::context::compact(de["tree_markdown"].as_str().unwrap(), &de["elements"]);
+        let mut log_e = Journal::new(0);
+        turn_live
+            .observe(9, re, de, &mut turn_cam, default_opts, &mut log_e)
+            .await
+            .unwrap();
+        assert_eq!(
+            log_e.content[0]["text"].as_str().unwrap(),
+            format!("Current view {view_num} · window 9\n{full_e}")
+        );
+    }
+    let (re_opt_in, de_opt_in) = synthetic_a11y_observation(pid, 9, "s00000202", Some(1), 30, &[]);
+    let mut log_opt_in = Journal::new(0);
+    turn_live
+        .observe(
+            9,
+            re_opt_in,
+            de_opt_in,
+            &mut turn_cam,
+            super::super::ObserveOptions {
+                a11y_diff: Some(true),
+                ..super::super::ObserveOptions::default()
+            },
+            &mut log_opt_in,
+        )
+        .await
+        .unwrap();
+    assert!(log_opt_in.content[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Current view 3 · window 9 (no change since view 2, rev=1)\n"));
+
+    let (r_opt_out, d_opt_out) =
+        synthetic_a11y_observation(pid, 10, "s00000107", Some(2), 30, &rewritten_refs);
+    let (full_opt_out, _) = super::super::context::compact(
+        d_opt_out["tree_markdown"].as_str().unwrap(),
+        &d_opt_out["elements"],
+    );
+    let mut log_opt_out = Journal::new(0);
+    live.observe(
+        10,
+        r_opt_out,
+        d_opt_out,
+        &mut cam10,
+        super::super::ObserveOptions {
+            query: Some("Field"),
+            a11y_diff: Some(false),
+            ..super::super::ObserveOptions::default()
+        },
+        &mut log_opt_out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        log_opt_out.content[0]["text"].as_str().unwrap(),
+        format!("Current view 8 · window 10\n{full_opt_out}")
+    );
+
+    live.clear_native().await;
+    assert!(live.a11y_baseline.is_none());
+
+    cam9.close().await;
+    cam10.close().await;
+    turn_cam.close().await;
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff3_a11y_diff_content_never_leaks_into_telemetry() {
+    use cua_driver_core::live_telemetry::{flush_telemetry_sink, LiveWideEvent};
+
+    const SECRET: &str = "sk-live-DIFF-SECRET-999";
+
+    let pid = 4242;
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: None,
+    };
+    let (mut live, _viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let mut camera = super::super::camera::Camera::for_test(
+        9,
+        super::super::camera::Capture::default(),
+        live.preview.clone(),
+    );
+    let opts = super::super::ObserveOptions::default();
+
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl_path = dir.path().join("a11y-diff-ff3.jsonl");
+
+    // Turn 1: clean baseline.
+    let (r1, d1) = synthetic_a11y_observation(pid, 9, "s00000300", Some(1), 40, &[]);
+    let mut log1 = Journal::new(0);
+    log1.set_telemetry_path_override(Some(jsonl_path.clone()));
+    let view1 = live.observe(9, r1, d1, &mut camera, opts, &mut log1).await.unwrap();
+    let _ = log1.finish(Some((&view1, &camera)));
+
+    // Turn 2: diff row carrying the secret in both label and value.
+    let (r2, d2) = synthetic_a11y_observation(
+        pid,
+        9,
+        "s00000301",
+        Some(2),
+        40,
+        &[(6, SECRET, SECRET)],
+    );
+    let mut log2 = Journal::new(0);
+    log2.set_telemetry_path_override(Some(jsonl_path.clone()));
+    let view2 = live.observe(9, r2, d2, &mut camera, opts, &mut log2).await.unwrap();
+    let diff_text = log2.content[0]["text"].as_str().unwrap().to_owned();
+    assert!(diff_text.contains(" (diff since view 1, rev=2)\n"));
+    assert!(diff_text.contains(SECRET));
+
+    let reply2 = log2.finish(Some((&view2, &camera)));
+    assert!(reply2.get("structuredContent").is_none());
+    let meta2 = reply2["_meta"]["ai.cua/live"].to_string();
+    assert!(
+        !meta2.contains(SECRET),
+        "secret leaked into _meta[ai.cua/live]: {meta2}"
+    );
+
+    // Turn 3: no-change follow-up while secret remains in baseline.
+    let (r3, d3) = synthetic_a11y_observation(
+        pid,
+        9,
+        "s00000302",
+        Some(2),
+        40,
+        &[(6, SECRET, SECRET)],
+    );
+    let mut log3 = Journal::new(0);
+    log3.set_telemetry_path_override(Some(jsonl_path.clone()));
+    let view3 = live.observe(9, r3, d3, &mut camera, opts, &mut log3).await.unwrap();
+    assert!(log3.content[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(" (no change since view 2, rev=2)\n"));
+    let reply3 = log3.finish(Some((&view3, &camera)));
+    let meta3 = reply3["_meta"]["ai.cua/live"].to_string();
+    assert!(
+        !meta3.contains(SECRET),
+        "secret leaked into no-change _meta[ai.cua/live]: {meta3}"
+    );
+
+    assert!(flush_telemetry_sink(Duration::from_secs(2)));
+    let jsonl = std::fs::read_to_string(&jsonl_path).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for line in lines {
+        assert!(
+            !line.contains(SECRET),
+            "secret leaked into JSONL telemetry sink: {line}"
+        );
+        let _: LiveWideEvent = serde_json::from_str(line).unwrap();
+    }
+
+    camera.close().await;
+    sdk.shutdown().await.unwrap();
+}

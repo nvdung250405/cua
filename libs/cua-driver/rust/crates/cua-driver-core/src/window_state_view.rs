@@ -1244,6 +1244,74 @@ impl DiffReport {
     }
 }
 
+/// Shared outcome of comparing two accessibility markdown trees.
+///
+/// Reused by `cua-driver-live` so live observation diffing shares
+/// `diff_markdown`, `DIFF_CELL_LIMIT`, `DIFF_MAX_PERCENT_OF_FULL`, and
+/// [`DiffReport::render`] with `get_window_state(since: ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeDiffOutcome {
+    NoChange { rendered: String },
+    Diff {
+        rendered: String,
+        added: usize,
+        changed: usize,
+        removed: usize,
+        reindexed_runs: usize,
+    },
+    Fallback { reason: &'static str },
+}
+
+fn has_markdown_rows(md: &str) -> bool {
+    md.lines().any(|line| line.trim_start().starts_with("- "))
+}
+
+/// Compute a markdown row diff against `old_md` using the shared
+/// `window_state_view` LCS/Myers engine and size thresholds.
+pub fn compute_tree_diff(
+    old_md: &str,
+    new_md: &str,
+    since_label: &str,
+    new_snapshot: Option<&str>,
+) -> TreeDiffOutcome {
+    if old_md.trim().is_empty() || !has_markdown_rows(old_md) {
+        return TreeDiffOutcome::Fallback {
+            reason: "empty_baseline",
+        };
+    }
+    if !has_markdown_rows(new_md) {
+        return TreeDiffOutcome::Fallback {
+            reason: "too_much_changed",
+        };
+    }
+    match diff_markdown(old_md, new_md) {
+        Err(DiffError::TooLarge) => TreeDiffOutcome::Fallback {
+            reason: "diff_too_large",
+        },
+        Ok(report) => {
+            if report.is_empty() {
+                TreeDiffOutcome::NoChange {
+                    rendered: report.render(since_label, new_snapshot, None),
+                }
+            } else if report.render_len().saturating_mul(100)
+                > new_md.len().saturating_mul(DIFF_MAX_PERCENT_OF_FULL)
+            {
+                TreeDiffOutcome::Fallback {
+                    reason: "too_much_changed",
+                }
+            } else {
+                TreeDiffOutcome::Diff {
+                    rendered: report.render(since_label, new_snapshot, None),
+                    added: report.added.len(),
+                    changed: report.changed.len(),
+                    removed: report.removed.len(),
+                    reindexed_runs: report.reindexed.len(),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2441,5 +2509,92 @@ mod tests {
         );
         assert!(s.get("background_input").is_some());
         assert!(s.get("_note").is_some());
+    }
+
+    #[test]
+    fn compute_tree_diff_covers_no_change_diff_reindexed_and_fallbacks() {
+        // 1. Empty or non-markdown baseline -> Fallback("empty_baseline").
+        for baseline in ["", "   \n  ", "[0] button \"Plain\""] {
+            assert_eq!(
+                compute_tree_diff(baseline, OLD, "view 1", Some("s00000002")),
+                TreeDiffOutcome::Fallback {
+                    reason: "empty_baseline",
+                }
+            );
+        }
+
+        // 2. Identical trees -> NoChange carrying the new snapshot_id.
+        match compute_tree_diff(OLD, OLD, "view 1", Some("s00000002")) {
+            TreeDiffOutcome::NoChange { rendered } => {
+                assert!(rendered.starts_with("no change since view 1"));
+                assert!(rendered.contains("s00000002:N"));
+            }
+            other => panic!("expected NoChange, got {other:?}"),
+        }
+
+        // 3. Incremental edit + insertion -> Diff with reindexed range.
+        let tail_old: String = (2..20)
+            .map(|i| format!("  - [{i}] AXButton \"Action {i}\" [id=act{i} actions=[press]]\n"))
+            .collect();
+        let tail_new: String = (2..20)
+            .map(|i| {
+                format!(
+                    "  - [{}] AXButton \"Action {i}\" [id=act{i} actions=[press]]\n",
+                    i + 1
+                )
+            })
+            .collect();
+        let big_old = format!(
+            "- [0] AXWindow \"Doc\"\n  - [1] AXTextField \"Name\" = \"a\" [id=name]\n{tail_old}"
+        );
+        let big_new = format!(
+            "- [0] AXWindow \"Doc\"\n  - [1] AXTextField \"Name\" = \"ab\" [id=name]\n  - [2] AXCheckBox \"New\" [id=new]\n{tail_new}"
+        );
+        match compute_tree_diff(&big_old, &big_new, "view 1", Some("s00000003")) {
+            TreeDiffOutcome::Diff {
+                rendered,
+                added,
+                changed,
+                removed,
+                reindexed_runs,
+            } => {
+                assert_eq!(added, 1);
+                assert_eq!(changed, 1);
+                assert_eq!(removed, 0);
+                assert_eq!(reindexed_runs, 1);
+                assert!(rendered.contains("since view 1: 1 added, 1 changed, 0 removed."));
+                assert!(rendered.contains("+ [2] AXCheckBox \"New\""));
+                assert!(rendered.contains("~ [1] AXTextField \"Name\" = \"ab\""));
+                assert!(rendered.contains("reindexed: [2-19] -> [3-20]"));
+                assert!(rendered.contains("s00000003:N"));
+            }
+            other => panic!("expected Diff, got {other:?}"),
+        }
+
+        // 4. Rewritten tree (> DIFF_MAX_PERCENT_OF_FULL) -> Fallback("too_much_changed").
+        let rewritten = "- [0] AXWindow \"Other\"\n  - [1] AXList \"x\"\n  - [2] AXButton \"Q\"\n  - [3] AXButton \"R\"\n  - [4] AXButton \"S\"";
+        assert_eq!(
+            compute_tree_diff(OLD, rewritten, "view 1", Some("s00000004")),
+            TreeDiffOutcome::Fallback {
+                reason: "too_much_changed",
+            }
+        );
+
+        // 5. Unmatched middle exceeding DIFF_CELL_LIMIT & sparse limit -> Fallback("diff_too_large").
+        let rows_old: usize = 2500;
+        let rows_new: usize = 2550;
+        assert!(rows_old * rows_new > DIFF_CELL_LIMIT);
+        let huge_old: String = (0..rows_old)
+            .map(|i| format!("- [{i}] AXButton \"Old {i}\"\n"))
+            .collect();
+        let huge_new: String = (0..rows_new)
+            .map(|i| format!("- [{i}] AXButton \"New {i}\"\n"))
+            .collect();
+        assert_eq!(
+            compute_tree_diff(&huge_old, &huge_new, "view 1", Some("s00000005")),
+            TreeDiffOutcome::Fallback {
+                reason: "diff_too_large",
+            }
+        );
     }
 }

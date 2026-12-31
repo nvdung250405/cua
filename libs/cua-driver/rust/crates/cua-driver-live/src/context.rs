@@ -51,6 +51,53 @@ fn outline(elements: &Value) -> String {
         .join("\n")
 }
 
+/// Strip trailing coordinate suffix, verbose closed-menu hint, and bare
+/// `[actions=[...]]` catalogue from a single markdown row.
+/// Returns `(body, closed_menu_count, trailing_point)`.
+fn strip_row_noise(left: &str) -> (&str, Option<&str>, &str) {
+    // Drop only the trailing action catalogue, never a substring
+    // inside a quoted value or a block with other state flags.
+    let (body, point) = left
+        .rsplit_once(" @(")
+        .filter(|(_, pos)| {
+            pos.bytes()
+                .all(|b| b.is_ascii_digit() || b",)- x".contains(&b))
+        })
+        .map_or((left, ""), |(body, _)| (body, &left[body.len()..]));
+    let (body, menu) = body
+        .strip_suffix(" items; click it to open)")
+        .and_then(|s| s.rsplit_once(" (closed menu, "))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or((body, None), |(s, n)| (s, Some(n)));
+    let body = body
+        .strip_suffix("]]")
+        .and_then(|s| s.rsplit_once(" [actions=["))
+        .filter(|(_, names)| !names.contains(['"', '[', ']']))
+        .map_or(body, |(prefix, _)| prefix);
+    (body, menu, point)
+}
+
+fn append_bounded_line(out: &mut String, remaining: &mut usize, row: &str) -> bool {
+    if !out.is_empty() {
+        if *remaining == 0 {
+            return true;
+        }
+        *remaining -= 1;
+        out.push('\n');
+    }
+    let len = row.chars().count();
+    if len > *remaining {
+        out.extend(row.chars().take(remaining.saturating_sub(1)));
+        if *remaining > 0 {
+            out.push('…');
+        }
+        return true;
+    }
+    *remaining -= len;
+    out.push_str(row);
+    false
+}
+
 pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
     let dense = tree.len() > 2_000;
     let mut out = if dense {
@@ -58,7 +105,7 @@ pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
     } else {
         String::new()
     };
-    let mut remaining = LIMIT - out.chars().count();
+    let mut remaining = LIMIT.saturating_sub(out.chars().count());
     let mut previous = None;
     for line in tree.lines() {
         let left = line.trim_start_matches(' ');
@@ -67,25 +114,7 @@ pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
             let depth = line.len() - left.len();
             let indent = (depth / 2).min(6);
             let mut row = String::from(&"      "[..if dense { indent.min(2) } else { indent }]);
-            // Drop only the trailing action catalogue, never a substring
-            // inside a quoted value or a block with other state flags.
-            let (body, point) = left
-                .rsplit_once(" @(")
-                .filter(|(_, pos)| {
-                    pos.bytes()
-                        .all(|b| b.is_ascii_digit() || b",)- x".contains(&b))
-                })
-                .map_or((left, ""), |(body, _)| (body, &left[body.len()..]));
-            let (body, menu) = body
-                .strip_suffix(" items; click it to open)")
-                .and_then(|s| s.rsplit_once(" (closed menu, "))
-                .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .map_or((body, None), |(s, n)| (s, Some(n)));
-            let body = body
-                .strip_suffix("]]")
-                .and_then(|s| s.rsplit_once(" [actions=["))
-                .filter(|(_, names)| !names.contains(['"', '[', ']']))
-                .map_or(body, |(prefix, _)| prefix);
+            let (body, menu, point) = strip_row_noise(left);
             // Chromium containers often expose only object replacement
             // characters for their children. Don't spend the text budget
             // on wrappers or drop a real control, value or state flag.
@@ -129,23 +158,44 @@ pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
         } else {
             line.to_owned()
         };
-        if !out.is_empty() {
-            if remaining == 0 {
-                return (out, true);
-            }
-            remaining -= 1;
-            out.push('\n');
-        }
-        let len = row.chars().count();
-        if len > remaining {
-            out.extend(row.chars().take(remaining.saturating_sub(1)));
-            if remaining > 0 {
-                out.push('…');
-            }
+        if append_bounded_line(&mut out, &mut remaining, &row) {
             return (out, true);
         }
-        remaining -= len;
-        out.push_str(&row);
+    }
+    (out, false)
+}
+
+/// Compact a rendered diff from [`cua_driver_core::window_state_view::compute_tree_diff`].
+/// Preserves headers (`since ...`, `no change since ...`), `reindexed: ...`
+/// lines, and `+ ` / `~ ` / `- ` prefixes with their original `[N]` indices.
+pub(super) fn compact_diff(rendered: &str) -> (String, bool) {
+    let dense = rendered.len() > 2_000;
+    let mut out = String::new();
+    let mut remaining = LIMIT;
+    for line in rendered.lines() {
+        let prefixed = line
+            .strip_prefix("+ ")
+            .map(|rest| ("+ ", rest))
+            .or_else(|| line.strip_prefix("~ ").map(|rest| ("~ ", rest)))
+            .or_else(|| line.strip_prefix("- ").map(|rest| ("- ", rest)));
+        let row = if let Some((prefix, rest)) = prefixed {
+            let (body, menu, point) = strip_row_noise(rest);
+            let mut row = String::with_capacity(line.len());
+            row.push_str(prefix);
+            row.push_str(body);
+            if let Some(n) = menu {
+                row.push_str(&format!(" (closed, {n} items)"));
+            }
+            if !dense || !body.contains('"') || body.contains("\"\"") || body.contains('\u{fffc}') {
+                row.push_str(point);
+            }
+            row
+        } else {
+            line.to_owned()
+        };
+        if append_bounded_line(&mut out, &mut remaining, &row) {
+            return (out, true);
+        }
     }
     (out, false)
 }
@@ -232,5 +282,37 @@ mod tests {
         );
         assert!(!cut);
         assert_eq!(text, "- [2] menu \"Edit\" (closed, 12 items)\n- [7] button \"Text\" @(30,30) 20x20\n- [9] button \"Text\"\n- static = \"Text\"");
+    }
+
+    #[test]
+    fn compact_diff_preserves_prefixes_indices_and_reindexed_runs() {
+        let rendered = concat!(
+            "since view 1 (s00000001): 1 added, 1 changed, 1 removed. Use element_tokens s00000002:N for + and ~ rows and unchanged rows; - ids are from view 1 (s00000001).\n",
+            "+ [3] button \"Save [actions=[press]]\" [actions=[press,showContextMenu]] @(12,22) 32x14\n",
+            "~ [5] menu \"Edit\" [actions=[click]] (closed menu, 12 items; click it to open)\n",
+            "- [8] AXButton \"Cancel\" [enabled=false actions=[press]]\n",
+            "reindexed: [9-20] -> [10-21]"
+        );
+        let (text, cut) = compact_diff(rendered);
+        assert!(!cut);
+        assert_eq!(
+            text,
+            concat!(
+                "since view 1 (s00000001): 1 added, 1 changed, 1 removed. Use element_tokens s00000002:N for + and ~ rows and unchanged rows; - ids are from view 1 (s00000001).\n",
+                "+ [3] button \"Save [actions=[press]]\" @(12,22) 32x14\n",
+                "~ [5] menu \"Edit\" (closed, 12 items)\n",
+                "- [8] AXButton \"Cancel\" [enabled=false actions=[press]]\n",
+                "reindexed: [9-20] -> [10-21]"
+            )
+        );
+
+        let no_change = "no change since view 1 (s00000001). Rows and indices are as before; use snapshot_id s00000002 in element_tokens (s00000002:N).";
+        let (unchanged_text, unchanged_cut) = compact_diff(no_change);
+        assert!(!unchanged_cut);
+        assert_eq!(unchanged_text, no_change);
+
+        let (long, truncated) = compact_diff(&format!("{rendered}\n+ [99] entry \"K\" = \"{}\"", "文".repeat(LIMIT)));
+        assert!(truncated && long.ends_with('…'));
+        assert_eq!(long.chars().count(), LIMIT);
     }
 }
