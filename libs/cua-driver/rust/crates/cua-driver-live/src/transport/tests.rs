@@ -1644,33 +1644,56 @@ async fn a11y_diff_cuts_repeated_observation_context_by_at_least_65_percent() {
     let t1 = log1.content[0]["text"].as_str().unwrap();
     assert!(t1.starts_with("Current view 1 · window 9\n"));
 
+    struct RepeatedTurn<'a> {
+        snap: &'a str,
+        rev: Option<u64>,
+        overrides: &'a [(usize, &'a str, &'a str)],
+        expected_hdr: &'a str,
+    }
+
     // Turns 2..=5: 2 no-change observations (O(1) rev fast path + LCS no-change)
     // and 2 small incremental edits (1 control, then 2 controls).
-    let repeated_turns: [(&str, Option<u64>, &[(usize, &str, &str)], &str); 4] = [
-        ("s00000002", Some(1), &[], " (no change since view 1, rev=1)"),
-        ("s00000003", Some(2), &[], " (no change since view 2, rev=2)"),
-        (
-            "s00000004",
-            Some(3),
-            &[(6, "Field 6", "updated-draft")],
-            " (diff since view 3, rev=3)",
-        ),
-        (
-            "s00000005",
-            Some(4),
-            &[
+    let repeated_turns = [
+        RepeatedTurn {
+            snap: "s00000002",
+            rev: Some(1),
+            overrides: &[],
+            expected_hdr: " (no change since view 1, rev=1)",
+        },
+        RepeatedTurn {
+            snap: "s00000003",
+            rev: Some(2),
+            overrides: &[],
+            expected_hdr: " (no change since view 2, rev=2)",
+        },
+        RepeatedTurn {
+            snap: "s00000004",
+            rev: Some(3),
+            overrides: &[(6, "Field 6", "updated-draft")],
+            expected_hdr: " (diff since view 3, rev=3)",
+        },
+        RepeatedTurn {
+            snap: "s00000005",
+            rev: Some(4),
+            overrides: &[
                 (6, "Field 6", "updated-draft"),
                 (12, "Field 12", "final-value"),
                 (15, "Field 15", "ready"),
             ],
-            " (diff since view 4, rev=4)",
-        ),
+            expected_hdr: " (diff since view 4, rev=4)",
+        },
     ];
 
     let mut diff_total_chars = 0usize;
     let mut full_total_chars = 0usize;
 
-    for (idx, (snap, rev, overrides, expected_hdr)) in repeated_turns.into_iter().enumerate() {
+    for (idx, turn) in repeated_turns.into_iter().enumerate() {
+        let RepeatedTurn {
+            snap,
+            rev,
+            overrides,
+            expected_hdr,
+        } = turn;
         let (res, data) = synthetic_a11y_observation(pid, 9, snap, rev, 120, overrides);
         let raw = data["tree_markdown"].as_str().unwrap();
         let (full_compact, _) = super::super::context::compact(raw, &data["elements"]);
