@@ -164,6 +164,7 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
             image: Default::default(),
             transport: None,
             scope: super::super::new_scope(),
+            mock_tool: None,
         };
         let (mut live, viewer) = super::super::new_session(driver, true);
         let (tx, rx) = mpsc::channel(8);
@@ -276,6 +277,7 @@ async fn connections_on_one_daemon_do_not_share_live_sessions() {
                 image: Default::default(),
                 transport: Some(transport.into()),
                 scope: super::super::new_scope(),
+                mock_tool: None,
             };
             let args = json!({"pid":1, "window_id":1, "session":label, "display_only":true});
             let result = super::super::invoke(&driver, "get_window_state", args)
@@ -455,14 +457,12 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
     )
     .await;
     let init_val = serde_json::to_value(&init_reply).unwrap();
-    assert_eq!(
-        init_val["result"]["capabilities"]["experimental"]["ai.cua/copilot"]["takeover_hook"],
-        "event_driven"
-    );
-    assert_eq!(
-        init_val["result"]["capabilities"]["experimental"]["ai.cua/copilot"]["actuation_profile"],
-        "balanced"
-    );
+    let copilot_exp = &init_val["result"]["capabilities"]["experimental"]["ai.cua/copilot"];
+    assert_eq!(copilot_exp["takeover_hook"], "event_driven");
+    assert_eq!(copilot_exp["actuation_profile"], "balanced");
+    assert_eq!(copilot_exp["tier1_guard"], true);
+    assert_eq!(copilot_exp["tier2_mode"], "off");
+    assert_eq!(copilot_exp["review_pause"], true);
 
     // End-to-end Guide-mode hard lock and QAS-6 Wayland fast-profile gate.
     let driver = super::super::Driver {
@@ -473,6 +473,7 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
         image: Default::default(),
         transport: None,
         scope: super::super::new_scope(),
+        mock_tool: None,
     };
     let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
     live.takeover_capability = TakeoverHookCapability::Unavailable {
@@ -580,6 +581,7 @@ async fn user_takeover_pauses_turn_emits_interrupt_and_keeps_session_alive() {
         image: Default::default(),
         transport: None,
         scope: super::super::new_scope(),
+        mock_tool: None,
     };
     let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
     live.takeover_capability = TakeoverHookCapability::EventDriven;
@@ -846,4 +848,679 @@ async fn subscriptions_listen_2026_07_28_and_legacy_resources_subscribe_coexist(
         );
         assert_eq!(publisher.demand.borrow().subscribed, still_subscribed);
     }
+}
+
+fn test_review_hud_geometry() -> ReviewHudGeometry {
+    ReviewHudGeometry {
+        hud: HudBounds {
+            x: 200.0,
+            y: 100.0,
+            width: 360.0,
+            height: 140.0,
+        },
+        confirm_button: HudBounds {
+            x: 220.0,
+            y: 186.0,
+            width: 100.0,
+            height: 36.0,
+        },
+        reject_button: HudBounds {
+            x: 340.0,
+            y: 186.0,
+            width: 100.0,
+            height: 36.0,
+        },
+    }
+}
+
+fn make_review_mock_tool(
+    pid: u32,
+    window_id: u64,
+    button_label: &'static str,
+    dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
+) -> super::super::MockToolFn {
+    use cua_driver_sdk::{ImageContent, ToolResult};
+    use std::sync::atomic::Ordering;
+
+    let frame_png = png();
+    Arc::new(move |name: &str, _args: Value| match name {
+        "list_windows" => {
+            let data = json!({
+                "windows": [{
+                    "pid": pid,
+                    "window_id": window_id,
+                    "app_name": "Notes",
+                    "title": "Workspace",
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+                    "z_index": 1,
+                    "is_on_screen": true
+                }]
+            });
+            ToolResult {
+                text: "ok".into(),
+                images: Vec::new(),
+                structured_json: Some(data.to_string()),
+                is_error: false,
+                error_code: None,
+                action: None,
+                degraded: false,
+                raw_json: String::new(),
+            }
+        }
+        "get_window_state" => {
+            let data = json!({
+                "pid": pid,
+                "window_id": window_id,
+                "app_name": "Notes",
+                "snapshot_id": "s00000001",
+                "screenshot_frame_valid": true,
+                "screenshot_width": 16,
+                "screenshot_height": 16,
+                "window_bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+                "tree_markdown": format!("[0] button \"{button_label}\""),
+                "elements": [{
+                    "element_index": 0,
+                    "element_token": "s00000001:0",
+                    "role": "button",
+                    "automation_id": "btn-primary",
+                    "label": button_label,
+                    "frame": {"x": 120.0, "y": 140.0, "w": 96.0, "h": 32.0}
+                }]
+            });
+            ToolResult {
+                text: "ok".into(),
+                images: vec![ImageContent {
+                    mime_type: "image/png".into(),
+                    data_base64: frame_png.clone(),
+                }],
+                structured_json: Some(data.to_string()),
+                is_error: false,
+                error_code: None,
+                action: None,
+                degraded: false,
+                raw_json: String::new(),
+            }
+        }
+        "run_steps" | "invoke_menu" => {
+            dispatch_count.fetch_add(1, Ordering::SeqCst);
+            let data = json!({"ok": true, "steps": [{"tool": "click", "ok": true}]});
+            ToolResult {
+                text: "ok".into(),
+                images: Vec::new(),
+                structured_json: Some(data.to_string()),
+                is_error: false,
+                error_code: None,
+                action: None,
+                degraded: false,
+                raw_json: String::new(),
+            }
+        }
+        other => ToolResult {
+            text: format!("unexpected mock tool: {other}"),
+            images: Vec::new(),
+            structured_json: None,
+            is_error: true,
+            error_code: Some("unexpected_tool".into()),
+            action: None,
+            degraded: false,
+            raw_json: String::new(),
+        },
+    })
+}
+
+#[tokio::test]
+async fn ff6a_irreversible_click_pauses_and_dispatches_only_after_hud_confirm() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_review_mock_tool(
+            pid,
+            9,
+            "Delete",
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    live.takeover_capability = TakeoverHookCapability::EventDriven;
+
+    let geometry = test_review_hud_geometry();
+    let (tx, rx) = mpsc::channel(16);
+    let (human_tx, human_rx) = mpsc::channel(16);
+    let takeover = TakeoverRuntime::for_test_with_review_geometry(
+        TakeoverArbiter::with_defaults(),
+        human_rx,
+        geometry,
+    );
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, Some(takeover))
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        // 1. Initialize and observe initial view (view 1).
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        let init = input.receive().await.unwrap().unwrap();
+        assert!(matches!(init.message, Event::Reply(v) if v["id"] == 1));
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        let obs = input.receive().await.unwrap().unwrap();
+        let Event::Reply(obs_reply) = obs.message else {
+            panic!("expected observe reply");
+        };
+        assert_eq!(obs_reply["result"]["isError"], false);
+        assert_eq!(obs_reply["result"]["_meta"]["ai.cua/live"]["view"], 1);
+
+        // 2. Click row 0 ("Delete") -> must pause at ReviewPause before any dispatch.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{"view":1,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+
+        let review_rec = input.receive().await.unwrap().unwrap();
+        let Event::Notice(notice) = review_rec.message else {
+            panic!("expected notifications/cua/review_required notice");
+        };
+        assert_eq!(notice["method"], "notifications/cua/review_required");
+        assert_eq!(notice["params"]["action_kind"], "click");
+        assert_eq!(notice["params"]["risk_tier"], "irreversible_write");
+        assert_eq!(notice["params"]["reason_code"], "irreversible_label");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // 3. Move pointer inside HUD (> 8 px) then click Confirm button -> 0 user_takeover.
+        let now = monotonic_now_us();
+        human_tx
+            .send(HumanInputEvent::PointerMove {
+                x: 210.0,
+                y: 120.0,
+                monotonic_us: now,
+            })
+            .await
+            .unwrap();
+        human_tx
+            .send(HumanInputEvent::PointerMove {
+                x: 260.0,
+                y: 200.0,
+                monotonic_us: now + 500,
+            })
+            .await
+            .unwrap();
+        human_tx
+            .send(HumanInputEvent::PointerButton {
+                x: 260.0,
+                y: 200.0,
+                monotonic_us: now + 1_000,
+            })
+            .await
+            .unwrap();
+
+        // Next record MUST be the turn reply directly (no `notifications/cua/interrupt`).
+        let turn_rec = input.receive().await.unwrap().unwrap();
+        let Event::Reply(turn_reply) = turn_rec.message else {
+            panic!("expected Reply after ConfirmClick, got unexpected notice");
+        };
+        assert_eq!(turn_reply["id"], 3);
+        assert_eq!(turn_reply["result"]["isError"], false);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        let timeline = &turn_reply["result"]["_meta"]["ai.cua/live"]["timeline"];
+        let marks = &timeline["marks_us"];
+        let t4 = marks["policy_checked_us"].as_i64().expect("t4 present");
+        let t5 = marks["review_resolved_us"].as_i64().expect("t5 present");
+        let t6 = marks["os_dispatched_us"].as_i64().expect("t6 present");
+        assert!(t4 >= 0);
+        assert!(t5 >= t4);
+        assert!(t6 >= t5);
+
+        let outcome = &timeline["outcome"];
+        assert_eq!(outcome["risk_tier"], "irreversible_write");
+        assert_eq!(outcome["guard_tier_invoked"], "tier1");
+        assert_eq!(outcome["guard_verdict"], "review_confirmed");
+        assert_eq!(outcome["user_takeover_triggered"], false);
+
+        drop(tx);
+        drop(human_tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6a confirm test timed out");
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff6a_review_pause_rejects_on_reject_button_timeout_and_external_takeover() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_review_mock_tool(
+            pid,
+            9,
+            "Delete",
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    live.takeover_capability = TakeoverHookCapability::EventDriven;
+    live.review_timeout_override = Some(Duration::from_millis(120));
+
+    let geometry = test_review_hud_geometry();
+    let (tx, rx) = mpsc::channel(16);
+    let (human_tx, human_rx) = mpsc::channel(16);
+    let takeover = TakeoverRuntime::for_test_with_review_geometry(
+        TakeoverArbiter::with_defaults(),
+        human_rx,
+        geometry,
+    );
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, Some(takeover))
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 1
+        ));
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(obs) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected initial observe reply");
+        };
+        assert_eq!(obs["result"]["_meta"]["ai.cua/live"]["view"], 1);
+
+        // (a) Reject button inside ReviewPause HUD -> review_rejected, 0 dispatches.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{"view":1,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev_a) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected review_required for case (a)");
+        };
+        assert_eq!(rev_a["method"], "notifications/cua/review_required");
+        human_tx
+            .send(HumanInputEvent::PointerButton {
+                x: 380.0,
+                y: 200.0,
+                monotonic_us: monotonic_now_us(),
+            })
+            .await
+            .unwrap();
+        let Event::Reply(reply_a) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected reply for case (a)");
+        };
+        assert_eq!(reply_a["id"], 3);
+        assert_eq!(reply_a["result"]["isError"], true);
+        let meta_a = &reply_a["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta_a["error"]["code"], "review_rejected");
+        assert_eq!(meta_a["timeline"]["outcome"]["guard_verdict"], "review_rejected");
+        assert!(meta_a["timeline"]["marks_us"]["os_dispatched_us"].is_null());
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // (b) Timeout fail-closed -> review_timeout, 0 dispatches.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":4,
+            "params":{"name":"computer","arguments":{"view":2,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev_b) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected review_required for case (b)");
+        };
+        assert_eq!(rev_b["method"], "notifications/cua/review_required");
+        let Event::Reply(reply_b) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected timeout reply for case (b)");
+        };
+        assert_eq!(reply_b["id"], 4);
+        assert_eq!(reply_b["result"]["isError"], true);
+        let meta_b = &reply_b["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta_b["error"]["code"], "review_timeout");
+        assert_eq!(meta_b["timeline"]["outcome"]["guard_verdict"], "review_rejected");
+        assert!(meta_b["timeline"]["marks_us"]["os_dispatched_us"].is_null());
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // (c) External click outside HUD -> interrupt(external_takeover) + review_rejected + session open.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":5,
+            "params":{"name":"computer","arguments":{"view":3,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev_c) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected review_required for case (c)");
+        };
+        assert_eq!(rev_c["method"], "notifications/cua/review_required");
+        human_tx
+            .send(HumanInputEvent::PointerButton {
+                x: 20.0,
+                y: 20.0,
+                monotonic_us: monotonic_now_us(),
+            })
+            .await
+            .unwrap();
+        let Event::Notice(int_c) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected notifications/cua/interrupt for case (c)");
+        };
+        assert_eq!(int_c["method"], "notifications/cua/interrupt");
+        assert_eq!(int_c["params"]["reason"], "external_takeover");
+        assert_eq!(int_c["params"]["trigger"], "pointer_button");
+        assert_eq!(int_c["params"]["session_state"], "paused_by_user");
+
+        let Event::Reply(reply_c) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected reply for case (c)");
+        };
+        assert_eq!(reply_c["id"], 5);
+        assert_eq!(reply_c["result"]["isError"], true);
+        let meta_c = &reply_c["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta_c["error"]["code"], "external_takeover");
+        assert_eq!(meta_c["timeline"]["outcome"]["guard_verdict"], "review_rejected");
+        assert_eq!(meta_c["timeline"]["outcome"]["user_takeover_triggered"], true);
+        assert!(meta_c["timeline"]["outcome"]["takeover_latency_us"].is_u64());
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // Session stays open after ExternalTakeover.
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"ping","id":6}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 6
+        ));
+
+        // (d) KillSwitch during ReviewPause -> interrupt(external_takeover, kill_switch) + 0 dispatches.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":7,
+            "params":{"name":"computer","arguments":{"view":4,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev_d) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected review_required for case (d)");
+        };
+        assert_eq!(rev_d["method"], "notifications/cua/review_required");
+        human_tx
+            .send(HumanInputEvent::KillSwitch {
+                monotonic_us: monotonic_now_us(),
+            })
+            .await
+            .unwrap();
+        let Event::Notice(int_d) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected notifications/cua/interrupt for case (d)");
+        };
+        assert_eq!(int_d["method"], "notifications/cua/interrupt");
+        assert_eq!(int_d["params"]["reason"], "external_takeover");
+        assert_eq!(int_d["params"]["trigger"], "kill_switch");
+        assert_eq!(int_d["params"]["session_state"], "paused_by_user");
+
+        let Event::Reply(reply_d) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected reply for case (d)");
+        };
+        assert_eq!(reply_d["id"], 7);
+        assert_eq!(reply_d["result"]["isError"], true);
+        let meta_d = &reply_d["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta_d["error"]["code"], "external_takeover");
+        assert_eq!(meta_d["timeline"]["outcome"]["guard_verdict"], "review_rejected");
+        assert_eq!(meta_d["timeline"]["outcome"]["user_takeover_triggered"], true);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // Session still alive after KillSwitch.
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"ping","id":8}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 8
+        ));
+
+        drop(tx);
+        drop(human_tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6a reject test timed out");
+    assert!(!matches!(live.state, super::super::State::Stopped));
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff6a_review_pause_resolves_via_control_plane_rpc_on_wayland_and_headless() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_review_mock_tool(
+            pid,
+            9,
+            "Send",
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    live.takeover_capability = TakeoverHookCapability::Unavailable {
+        reason: "wayland_no_global_input_hook",
+    };
+
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 1
+        ));
+
+        // Idle cua/review_decision must fail cleanly with -32000.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":2,
+            "params":{"review_id":"rev-none","decision":"confirm"}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(idle_err) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected idle error reply");
+        };
+        assert_eq!(idle_err["error"]["code"], -32000);
+
+        // Observe initial view 1.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(obs) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected observe reply");
+        };
+        assert_eq!(obs["result"]["_meta"]["ai.cua/live"]["view"], 1);
+
+        // Case 1: Confirm via control-plane RPC (with mismatched review_id rejected first).
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":4,
+            "params":{"name":"computer","arguments":{"view":1,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev_confirm) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected review_required notice for Send");
+        };
+        assert_eq!(rev_confirm["method"], "notifications/cua/review_required");
+        let review_id = rev_confirm["params"]["review_id"]
+            .as_str()
+            .expect("review_id")
+            .to_owned();
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // Wrong review_id must be refused and keep the gate paused.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":5,
+            "params":{"review_id":"rev-wrong","decision":"confirm"}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(wrong_id) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected wrong review_id error reply");
+        };
+        assert_eq!(wrong_id["error"]["code"], -32000);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // Matching Confirm unblocks dispatch.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":6,
+            "params":{"review_id":review_id,"decision":"confirm"}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(rpc_ok) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected RPC confirm reply");
+        };
+        assert_eq!(rpc_ok["id"], 6);
+        assert_eq!(rpc_ok["result"]["accepted"], true);
+        assert_eq!(rpc_ok["result"]["decision"], "confirm");
+
+        let Event::Reply(turn_ok) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected confirmed turn reply");
+        };
+        assert_eq!(turn_ok["id"], 4);
+        assert_eq!(turn_ok["result"]["isError"], false);
+        assert_eq!(
+            turn_ok["result"]["_meta"]["ai.cua/live"]["timeline"]["outcome"]["guard_verdict"],
+            "review_confirmed"
+        );
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        // Case 2: Reject via control-plane RPC -> 0 additional dispatches.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":7,
+            "params":{"name":"computer","arguments":{"view":2,"actions":[{"click":{"row":0}}]}}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev_reject) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected second review_required notice");
+        };
+        let review_id_2 = rev_reject["params"]["review_id"]
+            .as_str()
+            .expect("review_id_2")
+            .to_owned();
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":8,
+            "params":{"review_id":review_id_2,"decision":"reject"}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(rpc_rej) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected RPC reject reply");
+        };
+        assert_eq!(rpc_rej["id"], 8);
+        assert_eq!(rpc_rej["result"]["accepted"], true);
+        assert_eq!(rpc_rej["result"]["decision"], "reject");
+
+        let Event::Reply(turn_rej) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected rejected turn reply");
+        };
+        assert_eq!(turn_rej["id"], 7);
+        assert_eq!(turn_rej["result"]["isError"], true);
+        assert_eq!(
+            turn_rej["result"]["_meta"]["ai.cua/live"]["error"]["code"],
+            "review_rejected"
+        );
+        assert_eq!(
+            turn_rej["result"]["_meta"]["ai.cua/live"]["timeline"]["outcome"]["guard_verdict"],
+            "review_rejected"
+        );
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6a rpc test timed out");
+    sdk.shutdown().await.unwrap();
 }

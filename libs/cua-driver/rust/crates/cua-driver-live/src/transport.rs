@@ -12,13 +12,15 @@
 //! keeping the desktop session open. A v1 tools-only connection uses
 //! the daemon's ordinary call boundary, with no live selection or routers.
 
-use super::{apps, browser, overlay, preview, program, text, Journal, Live};
+use super::{apps, browser, overlay, preview, program, review, text, Journal, Live};
 use crate::{
     direct::{DirectTransport, Registry},
     SdkAdapter,
 };
 use anyhow::Result;
-use cua_driver_contract::{ActuationProfile, OverlayInput, SessionArbitrationState};
+use cua_driver_contract::{
+    ActuationProfile, OverlayInput, ReviewDecision, SessionArbitrationState,
+};
 use cua_driver_core::{
     image_defaults::ImageDefaults,
     ipc::lanes::{
@@ -30,7 +32,8 @@ use cua_driver_core::{
     protocol::{initialize_result, Request, Response},
     user_takeover::{
         monotonic_now_us, ArbitrationDecision, HudBounds, HumanInputEvent, KillSwitchChord,
-        TakeoverArbiter, TakeoverHookCapability, TakeoverYield,
+        ReviewHudGeometry, ReviewInputOutcome, TakeoverArbiter, TakeoverHookCapability,
+        TakeoverYield,
     },
 };
 use serde_json::{json, Value};
@@ -76,6 +79,8 @@ pub(super) struct TakeoverRuntime {
     events: mpsc::Receiver<HumanInputEvent>,
     _hook: Option<super::os::TakeoverHookHandle>,
     _bridge: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    review_geometry_override: Option<ReviewHudGeometry>,
 }
 
 impl TakeoverRuntime {
@@ -106,6 +111,8 @@ impl TakeoverRuntime {
             events: tokio_rx,
             _hook: hook,
             _bridge: bridge.flatten(),
+            #[cfg(test)]
+            review_geometry_override: None,
         })
     }
 
@@ -119,12 +126,120 @@ impl TakeoverRuntime {
             events,
             _hook: None,
             _bridge: None,
+            review_geometry_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_with_review_geometry(
+        arbiter: TakeoverArbiter,
+        events: mpsc::Receiver<HumanInputEvent>,
+        geometry: ReviewHudGeometry,
+    ) -> Self {
+        Self {
+            arbiter,
+            events,
+            _hook: None,
+            _bridge: None,
+            review_geometry_override: Some(geometry),
         }
     }
 
     fn has_live_hook(&self) -> bool {
         self._hook.is_some()
     }
+}
+
+struct ActiveReview {
+    req: review::ReviewRequest,
+    deadline: tokio::time::Instant,
+}
+
+fn review_geometry(takeover: &Option<TakeoverRuntime>) -> Option<ReviewHudGeometry> {
+    #[cfg(test)]
+    if let Some(geom) = takeover.as_ref().and_then(|rt| rt.review_geometry_override) {
+        return Some(geom);
+    }
+    #[cfg(not(test))]
+    let _ = takeover;
+    cursor_overlay::OVERLAY.active_review_hud_geometry()
+}
+
+async fn wait_review_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn enter_review(
+    req: review::ReviewRequest,
+    active_review: &mut Option<ActiveReview>,
+    takeover: &mut Option<TakeoverRuntime>,
+    out: &Output,
+) -> Result<()> {
+    let hud_req = review::build_review_hud_request(&req.prompt, req.target_rect, req.timeout);
+    let _ = cursor_overlay::OVERLAY.show_review_hud(&req.session_key, hud_req);
+    let geom = review_geometry(takeover);
+    if let Some(rt) = takeover.as_mut() {
+        rt.arbiter.enter_review_pause(geom.map(|g| g.hud));
+    }
+    out.event(Event::Notice(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cua/review_required",
+        "params": req.prompt,
+    })))?;
+    let deadline = tokio::time::Instant::now() + req.timeout;
+    *active_review = Some(ActiveReview { req, deadline });
+    Ok(())
+}
+
+fn finish_review(
+    active_review: &mut Option<ActiveReview>,
+    takeover: &mut Option<TakeoverRuntime>,
+    resolution: review::ReviewResolution,
+) {
+    if let Some(active) = active_review.take() {
+        cursor_overlay::OVERLAY.clear_review_hud(Some(&active.req.session_key));
+        if let Some(rt) = takeover
+            .as_mut()
+            .filter(|_| !matches!(resolution, review::ReviewResolution::ExternalTakeover(_)))
+        {
+            rt.arbiter.exit_review_pause();
+        }
+        let _ = active.req.reply.send(resolution);
+    }
+}
+
+fn handle_review_decision_rpc(
+    req: &Request,
+    id: Value,
+    active_review: &mut Option<ActiveReview>,
+    takeover: &mut Option<TakeoverRuntime>,
+) -> Response {
+    let input = match review::parse_review_decision_request(req) {
+        Ok(input) => input,
+        Err(message) => return Response::error(id, -32602, message),
+    };
+    let matches_active = active_review
+        .as_ref()
+        .is_some_and(|active| active.req.prompt.review_id == input.review_id);
+    if !matches_active {
+        return Response::error(id, -32000, "no matching active review");
+    }
+    let resolution = match input.decision {
+        ReviewDecision::Confirm => review::ReviewResolution::Confirmed,
+        ReviewDecision::Reject => review::ReviewResolution::Rejected,
+    };
+    finish_review(active_review, takeover, resolution);
+    Response::ok(
+        id,
+        json!({
+            "review_id": input.review_id,
+            "accepted": true,
+            "decision": input.decision,
+        }),
+    )
 }
 
 async fn recv_takeover_event(takeover: &mut Option<TakeoverRuntime>) -> Option<HumanInputEvent> {
@@ -409,6 +524,9 @@ async fn answer(
                         "actuation_profile": profile,
                         "overlay": true,
                         "guide_mode": true,
+                        "tier1_guard": true,
+                        "tier2_mode": "off",
+                        "review_pause": true,
                     }
                 });
             }
@@ -667,6 +785,11 @@ async fn requests_with_takeover(
             }
             continue;
         }
+        if req.method == "cua/review_decision" {
+            let reply = Response::error(id, -32000, "no active review pause");
+            out.send(mcp_wire::finish_response(era, &req.method, reply))?;
+            continue;
+        }
         if req.method != "tools/call" {
             if !observed {
                 if let Some(metadata) = req.initialize_metadata() {
@@ -762,6 +885,15 @@ async fn requests_with_takeover(
         // Keep the journal outside the future. On stop or user takeover,
         // drop the in-flight call first, then release held input before
         // writing any response (even to a client that stopped reading).
+        let is_copilot = live.copilot;
+        let current_epoch = live.views;
+        let (review_tx, mut review_rx) = mpsc::channel::<review::ReviewRequest>(4);
+        if is_copilot {
+            live.review_tx = Some(review_tx);
+        } else {
+            drop(review_tx);
+        }
+        let mut active_review: Option<ActiveReview> = None;
         let mut closed = false;
         let outcome = {
             let running = async {
@@ -787,11 +919,45 @@ async fn requests_with_takeover(
                     message = rx.recv() => {
                         let Some(message) = message else {
                             closed = true;
+                            finish_review(
+                                &mut active_review,
+                                &mut takeover,
+                                review::ReviewResolution::Cancelled,
+                            );
                             break Err(Interrupt::Cancel);
                         };
                         match admit(out, &mut protocol, message, Some(&id))? {
-                            Dispatch::Cancel => break Err(Interrupt::Cancel),
-                            Dispatch::Stop(stop) => break Err(Interrupt::Stop(stop)),
+                            Dispatch::Cancel => {
+                                finish_review(
+                                    &mut active_review,
+                                    &mut takeover,
+                                    review::ReviewResolution::Cancelled,
+                                );
+                                break Err(Interrupt::Cancel);
+                            }
+                            Dispatch::Stop(stop) => {
+                                finish_review(
+                                    &mut active_review,
+                                    &mut takeover,
+                                    review::ReviewResolution::Cancelled,
+                                );
+                                break Err(Interrupt::Stop(stop));
+                            }
+                            Dispatch::Request(other)
+                                if other.request.method == "cua/review_decision" =>
+                            {
+                                let reply = handle_review_decision_rpc(
+                                    &other.request,
+                                    other.id,
+                                    &mut active_review,
+                                    &mut takeover,
+                                );
+                                out.send(mcp_wire::finish_response(
+                                    other.era,
+                                    &other.request.method,
+                                    reply,
+                                ))?;
+                            }
                             Dispatch::Request(other) => {
                                 send_metadata(
                                     out,
@@ -809,8 +975,58 @@ async fn requests_with_takeover(
                             Dispatch::Ignore => {}
                         }
                     },
+                    Some(review_req) = review_rx.recv(),
+                        if is_copilot && active_review.is_none() =>
+                    {
+                        enter_review(review_req, &mut active_review, &mut takeover, out)?;
+                    },
                     event = recv_takeover_event(&mut takeover), if takeover_open => {
                         match event {
+                            Some(event) if active_review.is_some() => {
+                                let geom = review_geometry(&takeover);
+                                let decision = takeover.as_mut().map(|rt| {
+                                    rt.arbiter
+                                        .evaluate_review_input(event, geom, monotonic_now_us())
+                                });
+                                match decision {
+                                    Some(ReviewInputOutcome::ConfirmClick) => {
+                                        finish_review(
+                                            &mut active_review,
+                                            &mut takeover,
+                                            review::ReviewResolution::Confirmed,
+                                        );
+                                    }
+                                    Some(ReviewInputOutcome::RejectClick) => {
+                                        finish_review(
+                                            &mut active_review,
+                                            &mut takeover,
+                                            review::ReviewResolution::Rejected,
+                                        );
+                                    }
+                                    Some(ReviewInputOutcome::ExternalTakeover(yield_ev)) => {
+                                        let unattempted = active_review
+                                            .as_ref()
+                                            .map_or(0, |active| active.req.unattempted_actions);
+                                        let interrupt =
+                                            yield_ev.into_interrupt(current_epoch, unattempted);
+                                        out.event(Event::Notice(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "notifications/cua/interrupt",
+                                            "params": interrupt,
+                                        })))?;
+                                        finish_review(
+                                            &mut active_review,
+                                            &mut takeover,
+                                            review::ReviewResolution::ExternalTakeover(yield_ev),
+                                        );
+                                    }
+                                    Some(
+                                        ReviewInputOutcome::ExemptHudInteraction
+                                        | ReviewInputOutcome::Ignore,
+                                    )
+                                    | None => {}
+                                }
+                            }
                             Some(event) => {
                                 if let Some(rt) = takeover.as_mut() {
                                     let hud = cursor_overlay::OVERLAY
@@ -830,12 +1046,29 @@ async fn requests_with_takeover(
                             }
                         }
                     },
+                    _ = wait_review_deadline(active_review.as_ref().map(|r| r.deadline)),
+                        if active_review.is_some() =>
+                    {
+                        finish_review(
+                            &mut active_review,
+                            &mut takeover,
+                            review::ReviewResolution::Timeout,
+                        );
+                    },
                     Some((n, ok)) = steps.recv() => progress(out, &token, n, total, ok)?,
-                    reply = &mut running => break Ok(reply?),
+                    reply = &mut running => {
+                        finish_review(
+                            &mut active_review,
+                            &mut takeover,
+                            review::ReviewResolution::Cancelled,
+                        );
+                        break Ok(reply?);
+                    },
                     notice = viewer.notification() => out.update(notice)?,
                 }
             }
         };
+        live.review_tx = None;
         let reply = match outcome {
             Ok(reply) => reply,
             Err(Interrupt::Takeover(yield_ev)) => {

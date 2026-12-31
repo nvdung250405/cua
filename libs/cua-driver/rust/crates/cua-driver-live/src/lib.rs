@@ -26,6 +26,7 @@ mod overlay;
 mod preview;
 mod program;
 mod relay;
+mod review;
 mod sdk_adapter;
 mod source;
 mod target;
@@ -42,11 +43,16 @@ use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
 use cua_driver_contract::{ActionEffect, ActuationProfile, OverlayInput, OverlayMode};
 use cua_driver_core::desktop_state::FocusCleanupError;
+use cua_driver_core::live_telemetry::GuardVerdict;
 use cua_driver_core::pacing::{actuation_timings, ActuationTimings};
+use cua_driver_core::policy_guard::{
+    ActionContext, ActionRiskPolicyEngine, ControlMetadata, GuardDisposition, ProcessContext,
+};
 use cua_driver_core::user_takeover::TakeoverHookCapability;
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
+use review::{ReviewRequest, ReviewResolution};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,6 +62,9 @@ use std::{
 use tokio::time::Instant;
 
 pub use lanes::LiveGrant as Grant;
+
+#[cfg(test)]
+pub(crate) type MockToolFn = Arc<dyn Fn(&str, Value) -> ToolResult + Send + Sync>;
 
 #[derive(Clone)]
 struct Driver {
@@ -71,6 +80,8 @@ struct Driver {
     /// Suffix of this connection's `live-*` session labels. The cursor badge
     /// shows the label, so it is short and is not the transport session.
     scope: Arc<str>,
+    #[cfg(test)]
+    mock_tool: Option<MockToolFn>,
 }
 
 fn new_scope() -> Arc<str> {
@@ -88,6 +99,8 @@ impl Driver {
             image: grant.image.with_saved(),
             transport: None,
             scope: new_scope(),
+            #[cfg(test)]
+            mock_tool: None,
         }
     }
 }
@@ -107,6 +120,10 @@ fn scope_label(args: &mut Value, scope: &str, transport: &str) {
 
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
+    #[cfg(test)]
+    if let Some(mock) = &driver.mock_tool {
+        return Ok(mock(name, args));
+    }
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
@@ -135,6 +152,10 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
+    #[cfg(test)]
+    if let Some(mock) = &driver.mock_tool {
+        return Ok(mock(name, args));
+    }
     driver.target.verify()?;
     let result = invoke(driver, name, args).await;
     // On loss of identity, discard the result. A dispatched operation has
@@ -289,6 +310,11 @@ struct Live {
     actuation_profile: ActuationProfile,
     takeover_capability: TakeoverHookCapability,
     overlay_sessions: BTreeSet<String>,
+    policy_engine: ActionRiskPolicyEngine,
+    review_tx: Option<tokio::sync::mpsc::Sender<ReviewRequest>>,
+    process_name: Option<String>,
+    #[cfg(test)]
+    review_timeout_override: Option<Duration>,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
 }
@@ -560,9 +586,17 @@ impl Live {
 
     async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
         let pid = self.driver.target.pid;
-        self.driver.target.verify()?;
+        #[cfg(test)]
+        let skip_verify = self.driver.mock_tool.is_some();
+        #[cfg(not(test))]
+        let skip_verify = false;
+        if !skip_verify {
+            self.driver.target.verify()?;
+        }
         let data = self.driver.windows_of(pid).await?;
-        self.driver.target.verify()?;
+        if !skip_verify {
+            self.driver.target.verify()?;
+        }
         let (windows, front) = authorized_windows(&data, pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
@@ -717,6 +751,7 @@ impl Live {
             ready.1.close().await;
         }
         self.windows.clear();
+        self.process_name = None;
         // A Stop that interrupted a turn dropped its watch without waiting.
         self.preview.latest.send_replace(None);
         self.preview.state.send_replace(None);
@@ -778,7 +813,13 @@ impl Live {
             Ok(Some((view, camera))) => State::Ready(Box::new((view, camera))),
             Ok(None) => State::Idle,
             Err(error)
-                if matches!(self.state, State::Stopped) || self.driver.target.verify().is_err() =>
+                if matches!(self.state, State::Stopped) || {
+                    #[cfg(test)]
+                    let skip_verify = self.driver.mock_tool.is_some();
+                    #[cfg(not(test))]
+                    let skip_verify = false;
+                    !skip_verify && self.driver.target.verify().is_err()
+                } =>
             {
                 self.stop().await;
                 return log.fail(if self.scoped {
@@ -1091,6 +1132,263 @@ impl Live {
         }
     }
 
+    /// Resolve the desktop rectangle `[x, y, width, height]` of `action`'s
+    /// target control so `ReviewPause` HUD can anchor `NearTarget` when known.
+    fn resolve_target_rect(
+        &self,
+        view: &View,
+        action: &program::Action,
+        step: &Value,
+    ) -> Option<[f64; 4]> {
+        let valid_rect = |rect: [f64; 4]| {
+            rect.into_iter().all(f64::is_finite) && rect[2] > 0.0 && rect[3] > 0.0
+        };
+        if let Some(rect) = action
+            .row()
+            .zip(view.snapshot.as_deref())
+            .and_then(|(row, snapshot)| {
+                let token = format!("{snapshot}:{row}");
+                view.element_frames.get(&token).copied()
+            })
+            .filter(|rect| valid_rect(*rect))
+        {
+            return Some(rect);
+        }
+        if let Some(rect) = step
+            .as_object()
+            .and_then(|map| map.values().next())
+            .and_then(|args| args.get("element_token"))
+            .and_then(Value::as_str)
+            .and_then(|token| view.element_frames.get(token).copied())
+            .filter(|rect| valid_rect(*rect))
+        {
+            return Some(rect);
+        }
+        if let (Some(program::Control::Pixel([px, py])), Some(bounds), Some((pw, ph))) =
+            (action.control(), view.bounds.as_ref(), view.pixels)
+        {
+            if pw == 0 || ph == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+                return None;
+            }
+            let dx = bounds.x + f64::from(*px) * bounds.width / pw as f64;
+            let dy = bounds.y + f64::from(*py) * bounds.height / ph as f64;
+            let rect = [dx - 16.0, dy - 16.0, 32.0, 32.0];
+            if valid_rect(rect) {
+                return Some(rect);
+            }
+        }
+        None
+    }
+
+    /// Evaluate Tier-1 deterministic `ActionRiskPolicyEngine` (< 1 ms) and, when
+    /// required, block on `ReviewPause` before any OS input reaches `dispatch`.
+    ///
+    /// Returns `Ok(pause_elapsed)` when the action is allowed or explicitly
+    /// confirmed; returns `Err(())` (after recording `t4`, `t5`, zero-PII
+    /// `guard_verdict`, error code, and `log.receipt(false)`) when rejected,
+    /// timed out, interrupted by external takeover, or fail-closed blocked.
+    async fn check_tier1_policy_and_review(
+        &self,
+        view: &View,
+        action: &program::Action,
+        step: &Value,
+        n: usize,
+        log: &mut Journal,
+    ) -> std::result::Result<Duration, ()> {
+        let row = action.row().and_then(|idx| view.row_by_index(idx));
+        let label = row
+            .and_then(program::Row::label)
+            .or_else(|| match action.control() {
+                Some(program::Control::Name { name, .. }) => Some(name.as_str()),
+                _ => None,
+            });
+        let role = row.map(program::Row::role);
+        let automation_id = row.and_then(program::Row::automation_id);
+        let is_password = role.is_some_and(|r| {
+            let lower = r.to_ascii_lowercase();
+            lower.contains("password") || lower.contains("secure")
+        });
+        let menu_refs: Vec<&str> = action.menu_path().iter().map(String::as_str).collect();
+        let window_title = self
+            .windows
+            .get(&view.window)
+            .and_then(|w| w["title"].as_str());
+        let browser_url = self.browser.active_url();
+        let bounded_manifest = matches!(
+            cua_driver_core::restrictions::configured_capability_manifest(),
+            Ok(Some(_))
+        ) || matches!(
+            cua_driver_core::restrictions::configured_policy(),
+            Ok(Some(_))
+        );
+        let is_blind_pixel_action = matches!(action.control(), Some(program::Control::Pixel(_)));
+        let action_kind = action.policy_action_kind();
+
+        let ctx = ActionContext {
+            action: action_kind,
+            control: ControlMetadata {
+                label,
+                role,
+                automation_id,
+                menu_path: &menu_refs,
+                key_or_shortcut: action.key_or_shortcut(),
+                is_password,
+            },
+            process: ProcessContext {
+                process_name: self.process_name.as_deref(),
+                bundle_id: None,
+                window_title,
+                browser_url,
+                bounded_manifest,
+                untrusted_trigger: false,
+            },
+            is_blind_pixel_action,
+        };
+
+        let eval = self.policy_engine.evaluate(&ctx);
+        log.mark_policy_checked(Instant::now());
+        {
+            let outcome = log.outcome_mut();
+            outcome.risk_tier = Some(eval.risk_tier);
+            outcome.guard_tier_invoked = eval.tier_invoked;
+        }
+
+        match eval.disposition {
+            GuardDisposition::Allow => {
+                log.outcome_mut().guard_verdict = Some(GuardVerdict::Allow);
+                Ok(Duration::ZERO)
+            }
+            GuardDisposition::RequireReview { .. } | GuardDisposition::EscalateToTier2 { .. } => {
+                let Some(review_tx) = &self.review_tx else {
+                    log.outcome_mut().guard_verdict = Some(GuardVerdict::Blocked);
+                    log.set_error_code("review_unavailable");
+                    log.fail(format!(
+                        "Action {n} ({}) requires human review, but no review coordinator is attached (fail-closed). No input sent.",
+                        action.name()
+                    ));
+                    log.receipt(false);
+                    return Err(());
+                };
+
+                #[cfg(test)]
+                let timeout = self.review_timeout_override.unwrap_or_else(|| {
+                    Duration::from_millis(self.policy_engine.config().review_timeout_ms)
+                });
+                #[cfg(not(test))]
+                let timeout = Duration::from_millis(self.policy_engine.config().review_timeout_ms);
+
+                let prompt_label: Option<String> = if let Some(l) = label {
+                    Some(l.to_owned())
+                } else if !menu_refs.is_empty() {
+                    Some(menu_refs.join(" > "))
+                } else {
+                    match action {
+                        program::Action::Key(key) | program::Action::Shortcut(key) => {
+                            Some(key.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                let review_id = format!("rev-{}", uuid::Uuid::new_v4().simple());
+                let prompt = review::build_review_prompt(
+                    review_id,
+                    action_kind,
+                    eval,
+                    prompt_label.as_deref(),
+                    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                );
+                if prompt.validate().is_err() {
+                    log.outcome_mut().guard_verdict = Some(GuardVerdict::Blocked);
+                    log.set_error_code("review_unavailable");
+                    log.fail(format!(
+                        "Action {n} ({}) failed ReviewPause descriptor validation (fail-closed). No input sent.",
+                        action.name()
+                    ));
+                    log.receipt(false);
+                    return Err(());
+                }
+
+                let target_rect = self.resolve_target_rect(view, action, step);
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let req = ReviewRequest {
+                    session_key: review::review_session_key(&self.driver.scope),
+                    prompt,
+                    target_rect,
+                    timeout,
+                    unattempted_actions: log.unattempted(),
+                    reply: reply_tx,
+                };
+                let pause_started = Instant::now();
+                if review_tx.send(req).await.is_err() {
+                    log.outcome_mut().guard_verdict = Some(GuardVerdict::Blocked);
+                    log.set_error_code("review_unavailable");
+                    log.fail(format!(
+                        "Action {n} ({}) could not reach ReviewPause coordinator (fail-closed). No input sent.",
+                        action.name()
+                    ));
+                    log.receipt(false);
+                    return Err(());
+                }
+
+                let resolution = reply_rx.await;
+                let pause_elapsed = pause_started.elapsed();
+                log.mark_review_resolved(Instant::now());
+
+                match resolution {
+                    Ok(ReviewResolution::Confirmed) => {
+                        log.outcome_mut().guard_verdict = Some(GuardVerdict::ReviewConfirmed);
+                        Ok(pause_elapsed)
+                    }
+                    Ok(ReviewResolution::Rejected) => {
+                        log.outcome_mut().guard_verdict = Some(GuardVerdict::ReviewRejected);
+                        log.set_error_code("review_rejected");
+                        log.fail(format!(
+                            "Action {n} ({}) rejected at ReviewPause. No input sent.",
+                            action.name()
+                        ));
+                        log.receipt(false);
+                        Err(())
+                    }
+                    Ok(ReviewResolution::Timeout) => {
+                        log.outcome_mut().guard_verdict = Some(GuardVerdict::ReviewRejected);
+                        log.set_error_code("review_timeout");
+                        log.fail(format!(
+                            "Action {n} ({}) timed out waiting for confirmation (fail-closed). No input sent.",
+                            action.name()
+                        ));
+                        log.receipt(false);
+                        Err(())
+                    }
+                    Ok(ReviewResolution::ExternalTakeover(yield_ev)) => {
+                        {
+                            let outcome = log.outcome_mut();
+                            outcome.guard_verdict = Some(GuardVerdict::ReviewRejected);
+                            outcome.user_takeover_triggered = true;
+                            outcome.takeover_latency_us = Some(yield_ev.takeover_latency_us);
+                        }
+                        log.set_error_code("external_takeover");
+                        log.fail(format!(
+                            "Action {n} ({}) rejected by external user takeover during ReviewPause. Session remains open.",
+                            action.name()
+                        ));
+                        log.receipt(false);
+                        Err(())
+                    }
+                    Ok(ReviewResolution::Cancelled) | Err(_) => {
+                        log.outcome_mut().guard_verdict = Some(GuardVerdict::Blocked);
+                        log.set_error_code("review_cancelled");
+                        log.fail(format!(
+                            "Action {n} ({}) cancelled during ReviewPause. No input sent.",
+                            action.name()
+                        ));
+                        log.receipt(false);
+                        Err(())
+                    }
+                }
+            }
+        }
+    }
+
     async fn run_plan(
         &self,
         view: &View,
@@ -1099,7 +1397,7 @@ impl Live {
         steps: Vec<Value>,
         log: &mut Journal,
     ) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut deadline = Instant::now() + Duration::from_secs(10);
         #[cfg(target_os = "windows")]
         let mut click_anchors = Vec::new();
         let actions = &turn.actions;
@@ -1189,6 +1487,17 @@ impl Live {
                 log.action(action, None, &Value::Null);
                 log.receipt(true);
                 continue;
+            }
+            if self.copilot {
+                match self
+                    .check_tier1_policy_and_review(view, action, &step, n, log)
+                    .await
+                {
+                    Ok(pause_elapsed) => {
+                        deadline += pause_elapsed;
+                    }
+                    Err(()) => break,
+                }
             }
             let dispatch = self.dispatch(view.window, action.session(), step);
             #[cfg(target_os = "windows")]
@@ -1327,6 +1636,13 @@ impl Live {
         log: &mut Journal,
     ) -> Result<View> {
         let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
+        if let Some(name) = data["app_name"]
+            .as_str()
+            .or_else(|| data["process_name"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.process_name = Some(name.to_owned());
+        }
         self.views += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
             data["screenshot_width"]
@@ -1440,6 +1756,11 @@ fn new_session_with_copilot(
             },
         },
         overlay_sessions: BTreeSet::new(),
+        policy_engine: ActionRiskPolicyEngine::default_copilot(),
+        review_tx: None,
+        process_name: None,
+        #[cfg(test)]
+        review_timeout_override: None,
         #[cfg(feature = "experimental-realtime")]
         push: false,
     };

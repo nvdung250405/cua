@@ -328,6 +328,46 @@ impl Action {
     pub fn is_os_input(&self) -> bool {
         !matches!(self, Self::Expect(_))
     }
+
+    /// Map this action to the deterministic Tier-1 policy [`ActionKind`].
+    pub(crate) fn policy_action_kind(&self) -> cua_driver_core::policy_guard::ActionKind {
+        use cua_driver_core::policy_guard::ActionKind;
+        match self {
+            Self::Click(_) => ActionKind::Click,
+            Self::DoubleClick(_) => ActionKind::DoubleClick,
+            Self::RightClick(_) => ActionKind::RightClick,
+            Self::Key(_) => ActionKind::Key,
+            Self::Shortcut(_) => ActionKind::Shortcut,
+            Self::Menu(_) => ActionKind::Menu,
+            Self::Insert(_) => ActionKind::Insert,
+            Self::Scroll(_) => ActionKind::Scroll,
+            Self::Set(_) => ActionKind::Set,
+            Self::Type(_) => ActionKind::Type,
+            Self::Hover(_) => ActionKind::Hover,
+            Self::Drag(_) => ActionKind::Drag,
+            Self::Expect(_) => ActionKind::Expect,
+        }
+    }
+
+    /// Native menu path segments when this action is [`Action::Menu`].
+    pub(crate) fn menu_path(&self) -> &[String] {
+        match self {
+            Self::Menu(path) => path.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Key name, shortcut name, or edit payload used by Tier-1 terminal-submit
+    /// classification (never written into prompts or telemetry).
+    pub(crate) fn key_or_shortcut(&self) -> Option<&str> {
+        match self {
+            Self::Key(key) | Self::Shortcut(key) => Some(key.as_str()),
+            Self::Insert(text) | Self::Type((_, text)) | Self::Set((_, text)) => {
+                Some(text.as_str())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -336,6 +376,24 @@ pub struct Row {
     role: String,
     automation_id: Option<String>,
     label: Option<String>,
+}
+
+impl Row {
+    pub(crate) fn element_index(&self) -> u32 {
+        self.element_index
+    }
+
+    pub(crate) fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub(crate) fn automation_id(&self) -> Option<&str> {
+        self.automation_id.as_deref()
+    }
+
+    pub(crate) fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
 }
 
 pub fn rows(data: &Value) -> Vec<Row> {
@@ -415,8 +473,12 @@ impl View {
             .collect()
     }
 
+    pub(crate) fn row_by_index(&self, index: u32) -> Option<&Row> {
+        self.rows.iter().find(|row| row.element_index() == index)
+    }
+
     pub fn check_row(&self, index: u32, fresh: &Value) -> Result<()> {
-        let original = self.rows.iter().find(|row| row.element_index == index);
+        let original = self.row_by_index(index);
         ensure!(
             fresh["pid"] == self.pid
                 && fresh["window_id"] == self.window

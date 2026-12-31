@@ -66,6 +66,15 @@ impl Session {
         self.attached.take_if(|page| page.driver.target.pid != pid);
     }
 
+    /// URL of the currently selected attached browser tab, if any.
+    pub(crate) fn active_url(&self) -> Option<&str> {
+        self.attached
+            .as_ref()
+            .and_then(|attached| attached.tabs.get(attached.tab))
+            .map(|tab| tab.url.as_str())
+            .filter(|url| !url.is_empty())
+    }
+
     pub(super) fn attached(&self) -> Result<&Attached> {
         self.attached.as_ref().context(DETACHED)
     }

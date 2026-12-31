@@ -399,6 +399,10 @@ impl Camera {
         retry: bool,
         settings: Capture,
     ) -> Result<Self> {
+        #[cfg(test)]
+        if driver.mock_tool.is_some() {
+            return Ok(Self::for_test(window, settings, publisher));
+        }
         let source = Source::prepare(driver, window, retry).await?;
         let driver = driver.clone();
         let period = if source.sampled() {
@@ -494,6 +498,39 @@ impl Camera {
                     .wait_for(|f| f.samples > 0 || f.ended || f.fault.is_some()),
             )
             .await;
+        }
+    }
+
+    /// Headless camera fixture backed by an idle worker so unit tests can run
+    /// the full `Live::run_turn` / `Live::run_plan` pipeline without native
+    /// display capture.
+    #[cfg(test)]
+    pub(crate) fn for_test(window: u64, settings: Capture, publisher: preview::Publisher) -> Self {
+        let initial = Film {
+            samples: 1,
+            sampled_at: Some(Instant::now()),
+            ..Film::default()
+        };
+        let (_send, film) = watch::channel(initial);
+        let (lease, _lifetime) = watch::channel(Instant::now());
+        let request = publisher.demand;
+        let worker = tokio::spawn(async move {
+            let _keep_film_open = _send;
+            let _keep_lease_open = _lifetime;
+            std::future::pending::<()>().await;
+        });
+        Self {
+            window,
+            settings,
+            backend: "sampled",
+            media: Media::Off,
+            film,
+            lease,
+            request,
+            anchor: None,
+            reported: (0, 0),
+            view_sequence: 0,
+            worker,
         }
     }
 

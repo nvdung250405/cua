@@ -32,6 +32,17 @@ impl Target {
         }
     }
 
+    /// A synthetic PID target used only by headless unit tests with a mock tool
+    /// handler (`Driver::mock_tool`).
+    #[cfg(test)]
+    pub(crate) fn for_test(pid: u32) -> Self {
+        Self {
+            pid,
+            original: None,
+            advice: "",
+        }
+    }
+
     /// The process the host named with `--pid`.
     pub fn bind(pid: u32) -> Result<Self> {
         Self::new(pid, ". Start a new live session")

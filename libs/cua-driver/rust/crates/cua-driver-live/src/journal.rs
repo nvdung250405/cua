@@ -116,13 +116,11 @@ impl Journal {
         self.marks_us.model_first_token_us = Some(offset_us);
     }
 
-    #[allow(dead_code)]
     pub fn mark_policy_checked(&mut self, at: Instant) {
         let offset = self.offset_us(at);
         self.marks_us.policy_checked_us = Some(offset);
     }
 
-    #[allow(dead_code)]
     pub fn mark_review_resolved(&mut self, at: Instant) {
         let offset = self.offset_us(at);
         self.marks_us.review_resolved_us = Some(offset);
@@ -216,7 +214,7 @@ impl Journal {
         step.end_ms = Some(end);
         step.ok = Some(ok);
         let is_expect = step.action == "expect";
-        if !is_expect {
+        if !is_expect && ok {
             let offset = self.offset_us(now);
             self.marks_us.os_dispatched_us = Some(offset);
         }
