@@ -733,6 +733,14 @@ struct ReviewHudCached {
     serial: u64,
 }
 
+/// Tiles and published HUD geometry produced for a single overlay frame.
+#[derive(Default)]
+struct BuiltFrame {
+    tiles: Vec<Tile>,
+    hud_rect: Option<[f64; 4]>,
+    review_geometry: Option<ReviewHudGeometry>,
+}
+
 /// What to draw for one session, copied out of the model.
 struct Sprite {
     session: SessionKey,
@@ -919,14 +927,19 @@ impl HostThread {
             || !ann_sprites.is_empty()
             || !hud_sprites.is_empty()
             || review_sprite.is_some();
-        let (tiles, hud_rect, review_geometry) = if !has_content {
+        let built = if !has_content {
             self.ann_cache.clear();
             self.hud_cache.clear();
             self.review_cache = None;
-            (Vec::new(), None, None)
+            BuiltFrame::default()
         } else {
             self.build_tiles(sprites, ann_sprites, hud_sprites, review_sprite)?
         };
+        let BuiltFrame {
+            tiles,
+            hud_rect,
+            review_geometry,
+        } = built;
         self.host.hud_banner_rect.store(hud_rect);
         if let Some(geometry) = review_geometry {
             self.host.review_hud_geometry.store(Some(geometry));
@@ -1011,8 +1024,7 @@ impl HostThread {
         ann_sprites: Vec<AnnotationSprite>,
         hud_sprites: Vec<HudSprite>,
         review_sprite: Option<ReviewHudSprite>,
-    ) -> Result<(Vec<Tile>, Option<[f64; 4]>, Option<ReviewHudGeometry>), OverlayUnavailableReason>
-    {
+    ) -> Result<BuiltFrame, OverlayUnavailableReason> {
         self.sync_displays_if_needed()?;
         let mut tiles = Vec::with_capacity(
             sprites.len()
@@ -1075,7 +1087,11 @@ impl HostThread {
             }
         }
 
-        Ok((tiles, active_hud_rect, review_geometry))
+        Ok(BuiltFrame {
+            tiles,
+            hud_rect: active_hud_rect,
+            review_geometry,
+        })
     }
 
     fn review_hud_tile(
