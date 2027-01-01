@@ -175,6 +175,22 @@ pub struct Tier1Evaluation {
     pub tier_invoked: GuardTierInvoked,
 }
 
+impl Tier1Evaluation {
+    /// True when Tier-1 has already locked this action to human review
+    /// (irreversible write or explicit `RequireReview` disposition).
+    /// Under ADR-002, Tier-2 may never downgrade such an evaluation to `Allow`.
+    pub const fn is_locked_to_review(&self) -> bool {
+        matches!(self.risk_tier, RiskTier::IrreversibleWrite)
+            || matches!(self.disposition, GuardDisposition::RequireReview { .. })
+    }
+
+    /// True when Tier-1 escalated an ambiguous write for optional Tier-2
+    /// semantic scoring.
+    pub const fn needs_tier2_escalation(&self) -> bool {
+        matches!(self.disposition, GuardDisposition::EscalateToTier2 { .. })
+    }
+}
+
 #[inline]
 fn is_zero_width_or_format(ch: char) -> bool {
     matches!(

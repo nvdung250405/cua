@@ -142,6 +142,7 @@ pub mod single_flight;
 pub(crate) mod snapshot_test_support;
 pub mod text_only;
 pub mod text_sanitize;
+pub mod tier2_guard;
 pub mod timestamp;
 pub mod tool_activity;
 pub mod tool_args;

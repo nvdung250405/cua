@@ -58,6 +58,21 @@ pub const MAX_POLICY_PATTERN_CHARS: usize = 128;
 pub const MAX_REVIEW_ID_CHARS: usize = 64;
 pub const MAX_REVIEW_SUMMARY_CHARS: usize = 160;
 
+/// Phase 2B Tier-2 (`CUA-S1-Nano` ONNX INT8) manifest & calibration bounds (ADR-002).
+pub const TIER2_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_TIER2_MAX_SEQ_BYTES: usize = 256;
+pub const MAX_TIER2_MAX_SEQ_BYTES: usize = 1024;
+pub const DEFAULT_TIER2_MAX_OPTION_BYTES: usize = 96;
+pub const MAX_TIER2_MAX_OPTION_BYTES: usize = 256;
+pub const DEFAULT_TIER2_INTRA_THREADS: usize = 1;
+pub const MAX_TIER2_INTRA_THREADS: usize = 16;
+pub const DEFAULT_TIER2_TEMPERATURE: f32 = 1.0;
+pub const DEFAULT_TIER2_LOW_RISK_THRESHOLD: f32 = 0.25;
+pub const DEFAULT_TIER2_MIN_CONFIDENCE: f32 = 0.70;
+pub const DEFAULT_TIER2_ABSTENTION_ENTROPY_THRESHOLD: f32 = 0.50;
+pub const MAX_TIER2_MANIFEST_TEXT_CHARS: usize = 128;
+pub const MAX_TIER2_MANIFEST_PATH_CHARS: usize = 256;
+
 /// Default irreversible action labels classified as `IrreversibleWrite` by the
 /// Tier-1 deterministic guardrail engine.
 pub const DEFAULT_IRREVERSIBLE_LABEL_PATTERNS: &[&str] = &[
@@ -1043,6 +1058,376 @@ impl ReviewDecisionInput {
     }
 }
 
+const fn default_tier2_schema_version() -> u32 {
+    TIER2_MANIFEST_SCHEMA_VERSION
+}
+
+const fn default_tier2_intra_threads() -> usize {
+    DEFAULT_TIER2_INTRA_THREADS
+}
+
+const fn default_tier2_temperature() -> f32 {
+    DEFAULT_TIER2_TEMPERATURE
+}
+
+const fn default_tier2_low_risk_threshold() -> f32 {
+    DEFAULT_TIER2_LOW_RISK_THRESHOLD
+}
+
+const fn default_tier2_min_confidence() -> f32 {
+    DEFAULT_TIER2_MIN_CONFIDENCE
+}
+
+const fn default_tier2_abstention_entropy_threshold() -> f32 {
+    DEFAULT_TIER2_ABSTENTION_ENTROPY_THRESHOLD
+}
+
+const fn default_tier2_max_seq_bytes() -> usize {
+    DEFAULT_TIER2_MAX_SEQ_BYTES
+}
+
+const fn default_tier2_max_option_bytes() -> usize {
+    DEFAULT_TIER2_MAX_OPTION_BYTES
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_manifest_text_field(
+    field: &'static str,
+    value: &str,
+) -> Result<(), CopilotContractError> {
+    if value.trim().is_empty() {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    if value.chars().count() > MAX_TIER2_MANIFEST_TEXT_CHARS {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} exceeds {MAX_TIER2_MANIFEST_TEXT_CHARS} characters"),
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must not contain control characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relative_manifest_path(
+    field: &'static str,
+    raw: &str,
+) -> Result<(), CopilotContractError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must be a non-empty relative path without leading/trailing spaces"),
+        ));
+    }
+    if raw.chars().count() > MAX_TIER2_MANIFEST_PATH_CHARS {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} exceeds {MAX_TIER2_MANIFEST_PATH_CHARS} characters"),
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must not contain control characters"),
+        ));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must be a relative path, not an absolute path"),
+        ));
+    }
+    if raw.contains(':') {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must not contain a drive prefix or colon"),
+        ));
+    }
+    if raw == "." {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must name a model file, not `.`"),
+        ));
+    }
+    if raw
+        .split(['/', '\\'])
+        .any(|segment| segment.is_empty() || segment == "..")
+    {
+        return Err(CopilotContractError::new(
+            field,
+            format!("{field} must not contain empty segments or `..` path traversal"),
+        ));
+    }
+    Ok(())
+}
+
+/// Pinned local manifest and calibration parameters for the optional Phase 2B
+/// Tier-2 (`CUA-S1-Nano` ONNX INT8) semantic guardrail (ADR-002).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tier2ModelManifest {
+    #[serde(default = "default_tier2_schema_version")]
+    pub schema_version: u32,
+    pub model_name: String,
+    pub model_version: String,
+    pub license: String,
+    pub onnx_path: String,
+    pub onnx_sha256: String,
+    pub runtime_library_version: String,
+    pub runtime_library_sha256: String,
+    #[serde(default = "default_tier2_intra_threads")]
+    pub intra_threads: usize,
+    #[serde(default = "default_tier2_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_tier2_low_risk_threshold")]
+    pub low_risk_threshold: f32,
+    #[serde(default = "default_tier2_min_confidence")]
+    pub min_confidence: f32,
+    #[serde(default = "default_tier2_abstention_entropy_threshold")]
+    pub abstention_entropy_threshold: f32,
+    #[serde(default = "default_tier2_max_seq_bytes")]
+    pub max_seq_bytes: usize,
+    #[serde(default = "default_tier2_max_option_bytes")]
+    pub max_option_bytes: usize,
+}
+
+impl Tier2ModelManifest {
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if self.schema_version != TIER2_MANIFEST_SCHEMA_VERSION {
+            return Err(CopilotContractError::new(
+                "schema_version",
+                format!("schema_version must equal {TIER2_MANIFEST_SCHEMA_VERSION}"),
+            ));
+        }
+        validate_manifest_text_field("model_name", &self.model_name)?;
+        validate_manifest_text_field("model_version", &self.model_version)?;
+        validate_manifest_text_field("license", &self.license)?;
+        validate_relative_manifest_path("onnx_path", &self.onnx_path)?;
+        if !is_valid_sha256_hex(&self.onnx_sha256) {
+            return Err(CopilotContractError::new(
+                "onnx_sha256",
+                "onnx_sha256 must be exactly 64 hexadecimal characters",
+            ));
+        }
+        validate_manifest_text_field("runtime_library_version", &self.runtime_library_version)?;
+        if !is_valid_sha256_hex(&self.runtime_library_sha256) {
+            return Err(CopilotContractError::new(
+                "runtime_library_sha256",
+                "runtime_library_sha256 must be exactly 64 hexadecimal characters",
+            ));
+        }
+        if !(1..=MAX_TIER2_INTRA_THREADS).contains(&self.intra_threads) {
+            return Err(CopilotContractError::new(
+                "intra_threads",
+                format!("intra_threads must be between 1 and {MAX_TIER2_INTRA_THREADS}"),
+            ));
+        }
+        if !self.temperature.is_finite() || self.temperature <= 0.0 {
+            return Err(CopilotContractError::new(
+                "temperature",
+                "temperature must be a finite number strictly greater than 0.0",
+            ));
+        }
+        if !self.low_risk_threshold.is_finite()
+            || self.low_risk_threshold <= 0.0
+            || self.low_risk_threshold >= 1.0
+        {
+            return Err(CopilotContractError::new(
+                "low_risk_threshold",
+                "low_risk_threshold must be a finite number strictly within (0.0, 1.0)",
+            ));
+        }
+        if !self.min_confidence.is_finite()
+            || self.min_confidence <= 0.0
+            || self.min_confidence > 1.0
+        {
+            return Err(CopilotContractError::new(
+                "min_confidence",
+                "min_confidence must be a finite number within (0.0, 1.0]",
+            ));
+        }
+        if !self.abstention_entropy_threshold.is_finite()
+            || self.abstention_entropy_threshold <= 0.0
+        {
+            return Err(CopilotContractError::new(
+                "abstention_entropy_threshold",
+                "abstention_entropy_threshold must be a finite number strictly greater than 0.0",
+            ));
+        }
+        if !(1..=MAX_TIER2_MAX_SEQ_BYTES).contains(&self.max_seq_bytes) {
+            return Err(CopilotContractError::new(
+                "max_seq_bytes",
+                format!("max_seq_bytes must be between 1 and {MAX_TIER2_MAX_SEQ_BYTES}"),
+            ));
+        }
+        if !(1..=MAX_TIER2_MAX_OPTION_BYTES).contains(&self.max_option_bytes) {
+            return Err(CopilotContractError::new(
+                "max_option_bytes",
+                format!("max_option_bytes must be between 1 and {MAX_TIER2_MAX_OPTION_BYTES}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Closed decision vocabulary emitted by the optional Tier-2 guardrail.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier2DecisionKind {
+    Allow,
+    RequireReview,
+    AbstainOod,
+    Timeout,
+    Unavailable,
+    Error,
+}
+
+/// Calibrated probability score produced by a Tier-2 semantic classifier.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tier2Score {
+    pub risk_score: f32,
+    pub confidence: f32,
+    pub entropy: f32,
+    pub abstained: bool,
+    pub latency_us: u64,
+}
+
+impl Tier2Score {
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if !self.risk_score.is_finite() || !(0.0..=1.0).contains(&self.risk_score) {
+            return Err(CopilotContractError::new(
+                "risk_score",
+                "risk_score must be a finite probability in [0.0, 1.0]",
+            ));
+        }
+        if !self.confidence.is_finite() || !(0.0..=1.0).contains(&self.confidence) {
+            return Err(CopilotContractError::new(
+                "confidence",
+                "confidence must be a finite probability in [0.0, 1.0]",
+            ));
+        }
+        if !self.entropy.is_finite() || self.entropy < 0.0 {
+            return Err(CopilotContractError::new(
+                "entropy",
+                "entropy must be a finite non-negative number",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn probability_to_bps(probability: f32) -> Option<u16> {
+    if !probability.is_finite() {
+        return None;
+    }
+    let clamped = probability.clamp(0.0, 1.0);
+    Some((clamped * 10_000.0).round() as u16)
+}
+
+fn risk_score_to_bucket(risk_score: f32) -> Option<u8> {
+    if !risk_score.is_finite() {
+        return None;
+    }
+    let clamped = risk_score.clamp(0.0, 1.0);
+    Some(((clamped * 10.0).floor() as u8).min(9))
+}
+
+/// Zero-PII Tier-2 observation embedded inside wide-event telemetry (FF-3).
+///
+/// Compile-time zero-PII invariant: `Copy + Eq` with zero `String` fields.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct Tier2ShadowObservation {
+    pub mode: Tier2Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_score_bps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_bps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_bucket: Option<u8>,
+    pub latency_us: u64,
+    pub shadow_verdict: Tier2DecisionKind,
+    pub ood_abstain: bool,
+}
+
+impl Tier2ShadowObservation {
+    /// Construct a zero-PII telemetry observation from a calibrated [`Tier2Score`].
+    pub fn from_score(
+        mode: Tier2Mode,
+        shadow_verdict: Tier2DecisionKind,
+        score: &Tier2Score,
+    ) -> Self {
+        Self {
+            mode,
+            risk_score_bps: probability_to_bps(score.risk_score),
+            confidence_bps: probability_to_bps(score.confidence),
+            score_bucket: risk_score_to_bucket(score.risk_score),
+            latency_us: score.latency_us,
+            shadow_verdict,
+            ood_abstain: score.abstained || shadow_verdict == Tier2DecisionKind::AbstainOod,
+        }
+    }
+
+    /// Construct a zero-PII telemetry observation when no score was produced
+    /// (for example on timeout, unavailable model, or inference error).
+    pub const fn without_score(
+        mode: Tier2Mode,
+        shadow_verdict: Tier2DecisionKind,
+        latency_us: u64,
+        ood_abstain: bool,
+    ) -> Self {
+        Self {
+            mode,
+            risk_score_bps: None,
+            confidence_bps: None,
+            score_bucket: None,
+            latency_us,
+            shadow_verdict,
+            ood_abstain,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CopilotContractError> {
+        if let Some(bps) = self.risk_score_bps {
+            if bps > 10_000 {
+                return Err(CopilotContractError::new(
+                    "risk_score_bps",
+                    "risk_score_bps must be within 0..=10_000",
+                ));
+            }
+        }
+        if let Some(bps) = self.confidence_bps {
+            if bps > 10_000 {
+                return Err(CopilotContractError::new(
+                    "confidence_bps",
+                    "confidence_bps must be within 0..=10_000",
+                ));
+            }
+        }
+        if let Some(bucket) = self.score_bucket {
+            if bucket > 9 {
+                return Err(CopilotContractError::new(
+                    "score_bucket",
+                    "score_bucket must be within 0..=9",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1609,5 +1994,341 @@ mod tests {
                 .into_root_schema_for::<ReviewDecisionInput>()
         )
         .is_ok());
+    }
+
+    fn sample_tier2_manifest() -> Tier2ModelManifest {
+        Tier2ModelManifest {
+            schema_version: TIER2_MANIFEST_SCHEMA_VERSION,
+            model_name: "cua-s1-nano-guard".to_owned(),
+            model_version: "0.1.0-int8".to_owned(),
+            license: "Apache-2.0".to_owned(),
+            onnx_path: "models/cua_s1_nano_int8.onnx".to_owned(),
+            onnx_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            runtime_library_version: "1.22.0".to_owned(),
+            runtime_library_sha256:
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned(),
+            intra_threads: DEFAULT_TIER2_INTRA_THREADS,
+            temperature: DEFAULT_TIER2_TEMPERATURE,
+            low_risk_threshold: DEFAULT_TIER2_LOW_RISK_THRESHOLD,
+            min_confidence: DEFAULT_TIER2_MIN_CONFIDENCE,
+            abstention_entropy_threshold: DEFAULT_TIER2_ABSTENTION_ENTROPY_THRESHOLD,
+            max_seq_bytes: DEFAULT_TIER2_MAX_SEQ_BYTES,
+            max_option_bytes: DEFAULT_TIER2_MAX_OPTION_BYTES,
+        }
+    }
+
+    #[test]
+    fn tier2_manifest_score_and_observation_round_trip_defaults_and_schemas() {
+        let minimal: Tier2ModelManifest = serde_json::from_value(json!({
+            "model_name": "cua-s1-nano-guard",
+            "model_version": "0.1.0-int8",
+            "license": "Apache-2.0",
+            "onnx_path": "models/cua_s1_nano_int8.onnx",
+            "onnx_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "runtime_library_version": "1.22.0",
+            "runtime_library_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        }))
+        .unwrap();
+        assert_eq!(minimal, sample_tier2_manifest());
+        assert!(minimal.validate().is_ok());
+
+        let roundtripped: Tier2ModelManifest =
+            serde_json::from_value(serde_json::to_value(&minimal).unwrap()).unwrap();
+        assert_eq!(roundtripped, minimal);
+
+        let score = Tier2Score {
+            risk_score: 0.145,
+            confidence: 0.855,
+            entropy: 0.41,
+            abstained: false,
+            latency_us: 6_250,
+        };
+        assert!(score.validate().is_ok());
+        let reparsed_score: Tier2Score =
+            serde_json::from_value(serde_json::to_value(score).unwrap()).unwrap();
+        assert_eq!(reparsed_score, score);
+
+        let obs = Tier2ShadowObservation::from_score(
+            Tier2Mode::Shadow,
+            Tier2DecisionKind::Allow,
+            &score,
+        );
+        assert_eq!(obs.mode, Tier2Mode::Shadow);
+        assert_eq!(obs.risk_score_bps, Some(1_450));
+        assert_eq!(obs.confidence_bps, Some(8_550));
+        assert_eq!(obs.score_bucket, Some(1));
+        assert_eq!(obs.latency_us, 6_250);
+        assert_eq!(obs.shadow_verdict, Tier2DecisionKind::Allow);
+        assert!(!obs.ood_abstain);
+        assert!(obs.validate().is_ok());
+        let encoded_obs = serde_json::to_value(obs).unwrap();
+        assert_eq!(encoded_obs["shadow_verdict"], json!("allow"));
+        assert_eq!(
+            serde_json::from_value::<Tier2ShadowObservation>(encoded_obs).unwrap(),
+            obs
+        );
+
+        let edge_one = Tier2Score {
+            risk_score: 1.0,
+            confidence: 1.0,
+            entropy: 0.0,
+            abstained: false,
+            latency_us: 100,
+        };
+        let obs_one = Tier2ShadowObservation::from_score(
+            Tier2Mode::Enforce,
+            Tier2DecisionKind::RequireReview,
+            &edge_one,
+        );
+        assert_eq!(obs_one.risk_score_bps, Some(10_000));
+        assert_eq!(obs_one.score_bucket, Some(9));
+
+        let no_score = Tier2ShadowObservation::without_score(
+            Tier2Mode::Enforce,
+            Tier2DecisionKind::Timeout,
+            20_400,
+            false,
+        );
+        let encoded_no_score = serde_json::to_value(no_score).unwrap();
+        assert!(encoded_no_score.get("risk_score_bps").is_none());
+        assert!(encoded_no_score.get("confidence_bps").is_none());
+        assert!(encoded_no_score.get("score_bucket").is_none());
+        assert_eq!(encoded_no_score["shadow_verdict"], json!("timeout"));
+        assert_eq!(
+            serde_json::from_value::<Tier2ShadowObservation>(encoded_no_score).unwrap(),
+            no_score
+        );
+
+        // schemars 1.2.1 root schema generation succeeds for all Phase 2B Tier-2 types.
+        assert!(serde_json::to_value(
+            schema_settings()
+                .into_generator()
+                .into_root_schema_for::<Tier2ModelManifest>()
+        )
+        .is_ok());
+        assert!(serde_json::to_value(
+            schema_settings()
+                .into_generator()
+                .into_root_schema_for::<Tier2Score>()
+        )
+        .is_ok());
+        assert!(serde_json::to_value(
+            schema_settings()
+                .into_generator()
+                .into_root_schema_for::<Tier2ShadowObservation>()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn tier2_manifest_and_score_validation_rejects_invalid_bounds_paths_hashes_and_unknown_fields()
+    {
+        let valid = sample_tier2_manifest();
+
+        // Unknown fields rejected across all Tier-2 wire structs.
+        assert!(serde_json::from_value::<Tier2ModelManifest>(json!({
+            "model_name": "cua-s1-nano-guard",
+            "model_version": "0.1.0-int8",
+            "license": "Apache-2.0",
+            "onnx_path": "model.onnx",
+            "onnx_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "runtime_library_version": "1.22.0",
+            "runtime_library_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "unexpected": true
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<Tier2Score>(json!({
+            "risk_score": 0.1,
+            "confidence": 0.9,
+            "entropy": 0.2,
+            "abstained": false,
+            "latency_us": 100,
+            "extra": 1
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<Tier2ShadowObservation>(json!({
+            "mode": "shadow",
+            "latency_us": 100,
+            "shadow_verdict": "allow",
+            "ood_abstain": false,
+            "label": "must-not-exist"
+        }))
+        .is_err());
+
+        // schema_version != 1
+        let bad_schema = Tier2ModelManifest {
+            schema_version: 2,
+            ..valid.clone()
+        };
+        assert_eq!(bad_schema.validate().unwrap_err().field, "schema_version");
+
+        // temperature <= 0 / NaN / inf
+        for bad_temp in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let bad = Tier2ModelManifest {
+                temperature: bad_temp,
+                ..valid.clone()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "temperature");
+        }
+
+        // low_risk_threshold outside (0, 1)
+        for bad_thr in [0.0, 1.0, -0.1, 1.2, f32::NAN] {
+            let bad = Tier2ModelManifest {
+                low_risk_threshold: bad_thr,
+                ..valid.clone()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "low_risk_threshold");
+        }
+
+        // min_confidence outside (0, 1]
+        for bad_conf in [0.0, -0.2, 1.01, f32::NAN] {
+            let bad = Tier2ModelManifest {
+                min_confidence: bad_conf,
+                ..valid.clone()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "min_confidence");
+        }
+        let exact_one_conf = Tier2ModelManifest {
+            min_confidence: 1.0,
+            ..valid.clone()
+        };
+        assert!(exact_one_conf.validate().is_ok());
+
+        // abstention_entropy_threshold <= 0 / NaN
+        for bad_ent in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+            let bad = Tier2ModelManifest {
+                abstention_entropy_threshold: bad_ent,
+                ..valid.clone()
+            };
+            assert_eq!(
+                bad.validate().unwrap_err().field,
+                "abstention_entropy_threshold"
+            );
+        }
+
+        // Unsafe onnx_path variants
+        for bad_path in [
+            "",
+            "   ",
+            ".",
+            "../evil.onnx",
+            "models/../../evil.onnx",
+            "/abs.onnx",
+            "\\abs.onnx",
+            "C:\\abs.onnx",
+            "C:rel.onnx",
+            "models//double.onnx",
+            "models/evil.onnx/",
+        ] {
+            let bad = Tier2ModelManifest {
+                onnx_path: bad_path.to_owned(),
+                ..valid.clone()
+            };
+            assert_eq!(
+                bad.validate().unwrap_err().field,
+                "onnx_path",
+                "expected `{bad_path}` to be rejected"
+            );
+        }
+
+        // Invalid SHA-256 hex strings
+        for bad_hash in [
+            "abc",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        ] {
+            let bad_onnx = Tier2ModelManifest {
+                onnx_sha256: bad_hash.to_owned(),
+                ..valid.clone()
+            };
+            assert_eq!(bad_onnx.validate().unwrap_err().field, "onnx_sha256");
+
+            let bad_rt = Tier2ModelManifest {
+                runtime_library_sha256: bad_hash.to_owned(),
+                ..valid.clone()
+            };
+            assert_eq!(
+                bad_rt.validate().unwrap_err().field,
+                "runtime_library_sha256"
+            );
+        }
+
+        // intra_threads & byte length bounds
+        for bad_threads in [0, MAX_TIER2_INTRA_THREADS + 1] {
+            let bad = Tier2ModelManifest {
+                intra_threads: bad_threads,
+                ..valid.clone()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "intra_threads");
+        }
+        for bad_seq in [0, MAX_TIER2_MAX_SEQ_BYTES + 1] {
+            let bad = Tier2ModelManifest {
+                max_seq_bytes: bad_seq,
+                ..valid.clone()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "max_seq_bytes");
+        }
+        for bad_opt in [0, MAX_TIER2_MAX_OPTION_BYTES + 1] {
+            let bad = Tier2ModelManifest {
+                max_option_bytes: bad_opt,
+                ..valid.clone()
+            };
+            assert_eq!(bad.validate().unwrap_err().field, "max_option_bytes");
+        }
+
+        // Tier2Score validation
+        for bad_score in [
+            Tier2Score {
+                risk_score: -0.01,
+                confidence: 0.9,
+                entropy: 0.1,
+                abstained: false,
+                latency_us: 10,
+            },
+            Tier2Score {
+                risk_score: 1.01,
+                confidence: 0.9,
+                entropy: 0.1,
+                abstained: false,
+                latency_us: 10,
+            },
+            Tier2Score {
+                risk_score: f32::NAN,
+                confidence: 0.9,
+                entropy: 0.1,
+                abstained: false,
+                latency_us: 10,
+            },
+        ] {
+            assert_eq!(bad_score.validate().unwrap_err().field, "risk_score");
+        }
+        assert_eq!(
+            Tier2Score {
+                risk_score: 0.2,
+                confidence: 1.5,
+                entropy: 0.1,
+                abstained: false,
+                latency_us: 10,
+            }
+            .validate()
+            .unwrap_err()
+            .field,
+            "confidence"
+        );
+        assert_eq!(
+            Tier2Score {
+                risk_score: 0.2,
+                confidence: 0.8,
+                entropy: -0.01,
+                abstained: false,
+                latency_us: 10,
+            }
+            .validate()
+            .unwrap_err()
+            .field,
+            "entropy"
+        );
     }
 }

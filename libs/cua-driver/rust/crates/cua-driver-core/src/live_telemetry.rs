@@ -184,6 +184,8 @@ pub struct LiveOutcomeMeta {
     pub takeover_latency_us: Option<u64>,
     pub overlay_exclusion_status: OverlayExclusionStatus,
     pub dropped_preview_frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier2: Option<cua_driver_contract::Tier2ShadowObservation>,
 }
 
 /// Flat, zero-PII wide event emitted as one JSONL line when
@@ -413,5 +415,78 @@ mod tests {
         };
         emit_wide_event_to_path(dir.path().to_path_buf(), &event);
         assert!(flush_telemetry_sink(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn live_outcome_meta_omits_tier2_when_none_and_roundtrips_when_present() {
+        use cua_driver_contract::{
+            Tier2DecisionKind, Tier2Mode, Tier2Score, Tier2ShadowObservation,
+        };
+
+        let default_outcome = LiveOutcomeMeta::default();
+        let default_json = serde_json::to_value(default_outcome).unwrap();
+        assert!(
+            default_json.get("tier2").is_none(),
+            "tier2 key must be omitted when None for Phase 0-2A wire compatibility"
+        );
+        let decoded_default: LiveOutcomeMeta = serde_json::from_value(default_json).unwrap();
+        assert_eq!(decoded_default, default_outcome);
+
+        let event_without_tier2 = LiveWideEvent {
+            schema_version: LIVE_WIDE_EVENT_SCHEMA_VERSION,
+            profile: LiveProfile::TurnBased,
+            os: LiveOs::current(),
+            capture_backend: None,
+            view: Some(1),
+            window: Some(2),
+            requested: 1,
+            attempted: 1,
+            completed: 1,
+            unattempted: 0,
+            missing_receipt: false,
+            is_error: false,
+            duration_ms: 5,
+            marks_us: LiveMarksUs::default(),
+            outcome: LiveOutcomeMeta::default(),
+        };
+        let encoded_without = serde_json::to_value(event_without_tier2).unwrap();
+        assert!(encoded_without["outcome"].get("tier2").is_none());
+
+        let obs = Tier2ShadowObservation::from_score(
+            Tier2Mode::Shadow,
+            Tier2DecisionKind::Allow,
+            &Tier2Score {
+                risk_score: 0.12,
+                confidence: 0.88,
+                entropy: 0.36,
+                abstained: false,
+                latency_us: 4_200,
+            },
+        );
+        let outcome_with_tier2 = LiveOutcomeMeta {
+            risk_tier: Some(RiskTier::AmbiguousWrite),
+            guard_tier_invoked: GuardTierInvoked::Tier1PlusTier2,
+            guard_verdict: Some(GuardVerdict::ReviewConfirmed),
+            tier2: Some(obs),
+            ..LiveOutcomeMeta::default()
+        };
+        let encoded_with = serde_json::to_value(outcome_with_tier2).unwrap();
+        assert_eq!(encoded_with["tier2"]["mode"], serde_json::json!("shadow"));
+        assert_eq!(encoded_with["tier2"]["risk_score_bps"], serde_json::json!(1_200));
+        assert_eq!(encoded_with["tier2"]["confidence_bps"], serde_json::json!(8_800));
+        assert_eq!(encoded_with["tier2"]["score_bucket"], serde_json::json!(1));
+        assert_eq!(encoded_with["tier2"]["latency_us"], serde_json::json!(4_200));
+        assert_eq!(encoded_with["tier2"]["shadow_verdict"], serde_json::json!("allow"));
+        assert_eq!(encoded_with["tier2"]["ood_abstain"], serde_json::json!(false));
+        let decoded_with: LiveOutcomeMeta = serde_json::from_value(encoded_with).unwrap();
+        assert_eq!(decoded_with, outcome_with_tier2);
+
+        let event_with_tier2 = LiveWideEvent {
+            outcome: outcome_with_tier2,
+            ..event_without_tier2
+        };
+        let decoded_event: LiveWideEvent =
+            serde_json::from_value(serde_json::to_value(event_with_tier2).unwrap()).unwrap();
+        assert_eq!(decoded_event, event_with_tier2);
     }
 }
