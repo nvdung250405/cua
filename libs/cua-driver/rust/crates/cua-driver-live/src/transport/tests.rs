@@ -424,10 +424,12 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
         Some(&desktop),
         false,
         mcp_wire::ProtocolEra::Modern,
-        Some((
-            TakeoverHookCapability::EventDriven,
-            ActuationProfile::Balanced,
-        )),
+        Some(CopilotCapabilities {
+            takeover: TakeoverHookCapability::EventDriven,
+            actuation_profile: ActuationProfile::Balanced,
+            tier2_mode: Tier2Mode::Off,
+            tier2_ready: false,
+        }),
     )
     .await;
     let copilot_val = serde_json::to_value(&copilot_reply).unwrap();
@@ -450,10 +452,12 @@ async fn copilot_profile_exposes_overlay_and_enforces_guide_mode_hard_lock() {
         Some(&desktop),
         false,
         mcp_wire::ProtocolEra::Legacy,
-        Some((
-            TakeoverHookCapability::EventDriven,
-            ActuationProfile::Balanced,
-        )),
+        Some(CopilotCapabilities {
+            takeover: TakeoverHookCapability::EventDriven,
+            actuation_profile: ActuationProfile::Balanced,
+            tier2_mode: Tier2Mode::Off,
+            tier2_ready: false,
+        }),
     )
     .await;
     let init_val = serde_json::to_value(&init_reply).unwrap();
@@ -750,10 +754,12 @@ async fn subscriptions_listen_2026_07_28_and_legacy_resources_subscribe_coexist(
         None,
         false,
         mcp_wire::ProtocolEra::Modern,
-        Some((
-            TakeoverHookCapability::EventDriven,
-            ActuationProfile::Balanced,
-        )),
+        Some(CopilotCapabilities {
+            takeover: TakeoverHookCapability::EventDriven,
+            actuation_profile: ActuationProfile::Balanced,
+            tier2_mode: Tier2Mode::Off,
+            tier2_ready: false,
+        }),
     )
     .await;
     let ack = notice.expect("subscriptions/listen must emit acknowledged notice");
@@ -790,10 +796,12 @@ async fn subscriptions_listen_2026_07_28_and_legacy_resources_subscribe_coexist(
         None,
         false,
         mcp_wire::ProtocolEra::Modern,
-        Some((
-            TakeoverHookCapability::EventDriven,
-            ActuationProfile::Balanced,
-        )),
+        Some(CopilotCapabilities {
+            takeover: TakeoverHookCapability::EventDriven,
+            actuation_profile: ActuationProfile::Balanced,
+            tier2_mode: Tier2Mode::Off,
+            tier2_ready: false,
+        }),
     )
     .await;
     let ack2 = notice2.expect("filter subscriptions/listen must emit acknowledged notice");

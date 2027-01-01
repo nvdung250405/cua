@@ -1980,14 +1980,14 @@ fn resolve_session_tier2_mode(copilot: bool, requested: Option<Tier2Mode>) -> Ti
     let env_mode = std::env::var(GUARD_TIER2_MODE_ENV)
         .ok()
         .filter(|raw| !raw.trim().is_empty())
-        .and_then(|raw| match parse_tier2_mode(&raw) {
-            Ok(mode) => Some(mode),
+        .map(|raw| match parse_tier2_mode(&raw) {
+            Ok(mode) => mode,
             Err(_) => {
                 tracing::warn!(
                     env = GUARD_TIER2_MODE_ENV,
                     "invalid Tier-2 guardrail mode in environment; failing closed to enforce"
                 );
-                Some(Tier2Mode::Enforce)
+                Tier2Mode::Enforce
             }
         })
         .unwrap_or(Tier2Mode::Off);
