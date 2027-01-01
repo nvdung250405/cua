@@ -8,8 +8,13 @@ use crate::release_channel::ReleaseChannel;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
+use cua_driver_contract::Tier2Mode;
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use cua_driver_core::ipc::lanes::LiveGrant as Grant;
+use cua_driver_core::tier2_guard::{
+    parse_tier2_mode, tier2_mode_as_str, GUARD_TIER2_MODEL_ENV, GUARD_TIER2_MODE_ENV,
+    GUARD_TIER2_ORT_LIB_ENV,
+};
 use cursor_overlay::CursorConfig;
 use std::path::PathBuf;
 
@@ -564,6 +569,79 @@ impl TryFrom<String> for McpProfile {
     }
 }
 
+fn parse_tier2_mode_arg(raw: String) -> Result<Tier2Mode, String> {
+    parse_tier2_mode(&raw)
+}
+
+/// Phase 2B Tier-2 (`CUA-S1-Nano`) semantic guardrail options.
+///
+/// Local model manifest and ONNX Runtime library paths are accepted only by
+/// runtime-owning processes (`serve` or `mcp --direct`), never sent over IPC.
+#[derive(Debug, Default, Clone, Args)]
+pub struct Tier2GuardArgs {
+    /// Tier-2 semantic guardrail mode: `off` (default, Tier-1 deterministic
+    /// gate only), `shadow` (score and emit zero-PII telemetry without changing
+    /// Tier-1 decisions), or `enforce` (fail-closed semantic gating). Falls
+    /// back to `CUA_DRIVER_GUARD_TIER2_MODE`.
+    #[arg(
+        long = "guard-tier2-mode",
+        value_name = "MODE",
+        value_parser = PossibleValuesParser::new(["off", "shadow", "enforce"])
+            .try_map(parse_tier2_mode_arg),
+    )]
+    pub guard_tier2_mode: Option<Tier2Mode>,
+    /// Local path to the SHA-256 verified `tier2-manifest.json` bundle
+    /// (runtime-owning process only: `serve` or `mcp --direct`). Falls back to
+    /// `CUA_DRIVER_GUARD_TIER2_MODEL`.
+    #[arg(long = "guard-tier2-model", value_name = "PATH")]
+    pub guard_tier2_model: Option<PathBuf>,
+    /// Local path to the pinned `libonnxruntime` dynamic library
+    /// (runtime-owning process only: `serve` or `mcp --direct`). Falls back to
+    /// `CUA_DRIVER_GUARD_TIER2_ORT_LIB`.
+    #[arg(long = "guard-tier2-ort-lib", value_name = "PATH")]
+    pub guard_tier2_ort_lib: Option<PathBuf>,
+}
+
+impl Tier2GuardArgs {
+    /// Resolve the effective Tier-2 guardrail mode: CLI `--guard-tier2-mode`
+    /// wins over `CUA_DRIVER_GUARD_TIER2_MODE`, defaulting to `off`.
+    pub fn resolved_mode(&self) -> Result<Tier2Mode, String> {
+        if let Some(mode) = self.guard_tier2_mode {
+            return Ok(mode);
+        }
+        match crate::env_vars::var(GUARD_TIER2_MODE_ENV) {
+            Some(raw) if !raw.trim().is_empty() => parse_tier2_mode(&raw),
+            _ => Ok(Tier2Mode::Off),
+        }
+    }
+
+    /// True if any `--guard-tier2-*` CLI flag was passed explicitly.
+    pub fn any_cli_flag_set(&self) -> bool {
+        self.guard_tier2_mode.is_some()
+            || self.guard_tier2_model.is_some()
+            || self.guard_tier2_ort_lib.is_some()
+    }
+
+    /// True if a local manifest or ONNX Runtime library path was passed on CLI.
+    pub fn has_runtime_path_flags(&self) -> bool {
+        self.guard_tier2_model.is_some() || self.guard_tier2_ort_lib.is_some()
+    }
+
+    /// Export explicitly provided CLI values to the current runtime-owning
+    /// process environment so `cua-driver-live` reads them uniformly.
+    pub(crate) fn export(&self) {
+        if let Some(mode) = self.guard_tier2_mode {
+            std::env::set_var(GUARD_TIER2_MODE_ENV, tier2_mode_as_str(mode));
+        }
+        if let Some(model) = &self.guard_tier2_model {
+            std::env::set_var(GUARD_TIER2_MODEL_ENV, model);
+        }
+        if let Some(ort_lib) = &self.guard_tier2_ort_lib {
+            std::env::set_var(GUARD_TIER2_ORT_LIB_ENV, ort_lib);
+        }
+    }
+}
+
 #[derive(Debug, Default, Args)]
 pub struct McpOptions {
     /// Connect to a daemon on this socket or named pipe.
@@ -635,11 +713,41 @@ pub struct McpOptions {
     pub embedding: EmbeddingArgs,
     #[command(flatten)]
     pub cursor: CursorArgs,
+    #[command(flatten)]
+    pub tier2: Tier2GuardArgs,
 }
 
 impl McpOptions {
     pub(super) fn export_environment(&self) {
         self.embedding.export();
+    }
+
+    /// Validate Tier-2 guardrail options for `cua-driver mcp`.
+    ///
+    /// Enforces two hard boundaries:
+    /// 1. `--guard-tier2-*` options require the packed live surface (refused
+    ///    under `--legacy-mcp`, `--text-only`, or `--embedded`).
+    /// 2. IPC proxy security: proxied MCP clients (`!direct`) may NEVER pass
+    ///    `--guard-tier2-model` or `--guard-tier2-ort-lib` to force a shared
+    ///    daemon to `dlopen()` caller-supplied paths.
+    pub fn validate_tier2_for_mcp(&self, direct: bool, embedded: bool) -> Result<Tier2Mode, String> {
+        let non_packed = self.legacy_mcp || self.text_only || self.embedding.embedded || embedded;
+        if non_packed {
+            if self.tier2.any_cli_flag_set() {
+                return Err(
+                    "--guard-tier2-* options require the packed live MCP surface and cannot be combined with --legacy-mcp, --text-only, or --embedded"
+                        .to_owned(),
+                );
+            }
+            return Ok(Tier2Mode::Off);
+        }
+        if !direct && self.tier2.has_runtime_path_flags() {
+            return Err(
+                "--guard-tier2-model and --guard-tier2-ort-lib are restricted to runtime-owning processes (`cua-driver serve` or `cua-driver mcp --direct`) and cannot be passed through a proxied MCP client"
+                    .to_owned(),
+            );
+        }
+        self.tier2.resolved_mode()
     }
 
     /// Resolve the effective MCP profile: CLI `--profile` wins over
@@ -657,13 +765,20 @@ impl McpOptions {
     /// The packed-surface session these options ask for, or `None` when they
     /// leave the choice of surface open.
     pub fn live(&self) -> Option<Grant> {
-        let copilot = !self.legacy_mcp
-            && !self.text_only
-            && !self.embedding.embedded
+        let packed_eligible = !self.legacy_mcp && !self.text_only && !self.embedding.embedded;
+        let copilot = packed_eligible
             && self
                 .resolved_profile()
                 .map(McpProfile::is_copilot)
                 .unwrap_or(false);
+        let tier2_mode = if packed_eligible {
+            self.tier2
+                .resolved_mode()
+                .ok()
+                .filter(|mode| *mode != Tier2Mode::Off)
+        } else {
+            None
+        };
         let grant = Grant {
             pid: self.pid,
             foreground: self.foreground,
@@ -673,6 +788,7 @@ impl McpOptions {
                 quality: self.image_quality,
             },
             copilot,
+            tier2_mode,
         };
         (self.explicit_live || grant != Grant::default()).then_some(grant)
     }
@@ -732,11 +848,14 @@ pub struct ServeOptions {
     pub embedding: EmbeddingArgs,
     #[command(flatten)]
     pub cursor: CursorArgs,
+    #[command(flatten)]
+    pub tier2: Tier2GuardArgs,
 }
 
 impl ServeOptions {
     pub(super) fn export_environment(&self) {
         self.embedding.export();
+        self.tier2.export();
         // The core helper also requires embedded mode.
         if self.parent_liveness_stdio {
             std::env::set_var(cua_driver_core::PARENT_LIVENESS_STDIN_ENV, "1");
@@ -1414,5 +1533,142 @@ mod tests {
         assert!(parse_mcp(&["mcp", "--profile", "copilot", "--legacy-mcp"]).is_err());
         assert!(parse_mcp(&["mcp", "--profile", "copilot", "--text-only"]).is_err());
         assert!(parse_mcp(&["mcp", "--profile", "copilot", "--embedded"]).is_err());
+    }
+
+    #[test]
+    fn tier2_guard_flags_env_precedence_and_ipc_proxy_path_rejection() {
+        let mut env = Overrides::new();
+        env.unset(PROFILE_ENV);
+        env.unset(GUARD_TIER2_MODE_ENV);
+
+        // Default is `off`, and `LiveGrant.tier2_mode` stays `None` (0 wire drift).
+        let default = parse_mcp(&["mcp"]).unwrap();
+        assert_eq!(default.tier2.resolved_mode(), Ok(Tier2Mode::Off));
+        assert_eq!(default.live(), None);
+        assert_eq!(default.validate_tier2_for_mcp(false, false), Ok(Tier2Mode::Off));
+
+        // Env var activates `shadow` when CLI omits `--guard-tier2-mode`.
+        env.set(GUARD_TIER2_MODE_ENV, "shadow");
+        let from_env = parse_mcp(&["mcp", "--profile", "copilot"]).unwrap();
+        assert_eq!(from_env.tier2.resolved_mode(), Ok(Tier2Mode::Shadow));
+        assert_eq!(
+            from_env.live(),
+            Some(Grant {
+                copilot: true,
+                tier2_mode: Some(Tier2Mode::Shadow),
+                ..Default::default()
+            })
+        );
+
+        // CLI `--guard-tier2-mode` wins over env var in both directions.
+        let cli_enforce = parse_mcp(&[
+            "mcp",
+            "--profile",
+            "copilot",
+            "--guard-tier2-mode",
+            "enforce",
+        ])
+        .unwrap();
+        assert_eq!(cli_enforce.tier2.resolved_mode(), Ok(Tier2Mode::Enforce));
+        assert_eq!(
+            cli_enforce.live(),
+            Some(Grant {
+                copilot: true,
+                tier2_mode: Some(Tier2Mode::Enforce),
+                ..Default::default()
+            })
+        );
+
+        let cli_off = parse_mcp(&["mcp", "--guard-tier2-mode", "off"]).unwrap();
+        assert_eq!(cli_off.tier2.resolved_mode(), Ok(Tier2Mode::Off));
+        assert_eq!(cli_off.live(), None);
+
+        // Invalid env value is rejected clearly; invalid CLI value rejected at parse time.
+        env.set(GUARD_TIER2_MODE_ENV, "turbo");
+        let bad_env = parse_mcp(&["mcp"]).unwrap();
+        assert!(bad_env.tier2.resolved_mode().is_err());
+        assert!(bad_env.validate_tier2_for_mcp(true, false).is_err());
+        env.unset(GUARD_TIER2_MODE_ENV);
+        assert!(parse_mcp(&["mcp", "--guard-tier2-mode", "turbo"]).is_err());
+
+        // IPC proxy security boundary: proxied client (`!direct`) MUST NOT supply
+        // model manifest or ORT library paths.
+        let proxy_model = parse_mcp(&[
+            "mcp",
+            "--socket",
+            "/tmp/cua.sock",
+            "--guard-tier2-model",
+            "/tmp/tier2-manifest.json",
+        ])
+        .unwrap();
+        let err_model = proxy_model.validate_tier2_for_mcp(false, false).unwrap_err();
+        assert!(err_model.contains("runtime-owning"), "{err_model}");
+
+        let proxy_ort = parse_mcp(&[
+            "mcp",
+            "--socket",
+            "/tmp/cua.sock",
+            "--guard-tier2-ort-lib",
+            "/tmp/libonnxruntime.so",
+        ])
+        .unwrap();
+        let err_ort = proxy_ort.validate_tier2_for_mcp(false, false).unwrap_err();
+        assert!(err_ort.contains("runtime-owning"), "{err_ort}");
+
+        // Direct runtime-owning MCP accepts local model + ORT paths cleanly.
+        let direct_paths = parse_mcp(&[
+            "mcp",
+            "--direct",
+            "--profile",
+            "copilot",
+            "--guard-tier2-mode",
+            "shadow",
+            "--guard-tier2-model",
+            "/tmp/tier2-manifest.json",
+            "--guard-tier2-ort-lib",
+            "/tmp/libonnxruntime.so",
+        ])
+        .unwrap();
+        assert_eq!(
+            direct_paths.validate_tier2_for_mcp(true, false),
+            Ok(Tier2Mode::Shadow)
+        );
+
+        // Legacy / text-only / embedded surfaces reject `--guard-tier2-*` flags.
+        for bad in [
+            &["mcp", "--legacy-mcp", "--guard-tier2-mode", "shadow"][..],
+            &["mcp", "--text-only", "--guard-tier2-mode", "shadow"][..],
+            &["mcp", "--embedded", "--guard-tier2-mode", "shadow"][..],
+        ] {
+            let parsed = parse_mcp(bad).unwrap();
+            assert!(parsed.validate_tier2_for_mcp(true, false).is_err(), "{bad:?}");
+        }
+
+        // `serve` accepts all three `--guard-tier2-*` flags with the exact same shape.
+        let serve_cli = Cli::try_parse_from([
+            "cua-driver",
+            "serve",
+            "--guard-tier2-mode",
+            "shadow",
+            "--guard-tier2-model",
+            "/tmp/tier2-manifest.json",
+            "--guard-tier2-ort-lib",
+            "/tmp/libonnxruntime.so",
+        ])
+        .unwrap();
+        match serve_cli.command {
+            Some(Cmd::Serve(serve_opts)) => {
+                assert_eq!(serve_opts.tier2.resolved_mode(), Ok(Tier2Mode::Shadow));
+                assert_eq!(
+                    serve_opts.tier2.guard_tier2_model.as_deref(),
+                    Some(std::path::Path::new("/tmp/tier2-manifest.json"))
+                );
+                assert_eq!(
+                    serve_opts.tier2.guard_tier2_ort_lib.as_deref(),
+                    Some(std::path::Path::new("/tmp/libonnxruntime.so"))
+                );
+            }
+            other => panic!("expected serve command, got {other:?}"),
+        }
     }
 }

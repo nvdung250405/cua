@@ -14,7 +14,8 @@ use cua_driver_contract::{
     MAX_REVIEW_SUMMARY_CHARS, MAX_REVIEW_TIMEOUT_MS, MIN_REVIEW_TIMEOUT_MS,
 };
 use cua_driver_core::{
-    policy_guard::{risk_tier_to_guard_risk_tier, ActionKind, Tier1Evaluation},
+    live_telemetry::RiskTier,
+    policy_guard::{risk_tier_to_guard_risk_tier, ActionKind},
     protocol::Request,
     user_takeover::TakeoverYield,
 };
@@ -73,24 +74,25 @@ pub(crate) fn review_session_key(connection_scope: &str) -> String {
 pub(crate) fn build_review_prompt(
     review_id: String,
     action: ActionKind,
-    eval: Tier1Evaluation,
+    risk_tier: RiskTier,
+    reason_code: &str,
     control_label: Option<&str>,
     expires_in_ms: u64,
 ) -> ReviewPromptDescriptor {
     let clean_label =
         control_label.and_then(|raw| sanitize_overlay_text(raw, MAX_PROMPT_LABEL_CHARS));
     let raw_summary = match clean_label {
-        Some(label) => format!("{} \"{label}\" ({})", action.as_str(), eval.reason_code),
-        None => format!("{} ({})", action.as_str(), eval.reason_code),
+        Some(label) => format!("{} \"{label}\" ({reason_code})", action.as_str()),
+        None => format!("{} ({reason_code})", action.as_str()),
     };
     let display_summary = sanitize_overlay_text(&raw_summary, MAX_REVIEW_SUMMARY_CHARS)
-        .unwrap_or_else(|| format!("{} ({})", action.as_str(), eval.reason_code));
+        .unwrap_or_else(|| format!("{} ({reason_code})", action.as_str()));
 
     ReviewPromptDescriptor {
         review_id,
         action_kind: action.as_str().to_owned(),
-        risk_tier: risk_tier_to_guard_risk_tier(eval.risk_tier),
-        reason_code: eval.reason_code.to_owned(),
+        risk_tier: risk_tier_to_guard_risk_tier(risk_tier),
+        reason_code: reason_code.to_owned(),
         expires_in_ms: expires_in_ms.clamp(MIN_REVIEW_TIMEOUT_MS, MAX_REVIEW_TIMEOUT_MS),
         display_summary,
     }
@@ -150,6 +152,7 @@ mod tests {
     };
     use cua_driver_core::policy_guard::{
         ActionContext, ActionRiskPolicyEngine, ControlMetadata, GuardDisposition, ProcessContext,
+        Tier1Evaluation,
     };
     use serde_json::json;
     use tokio::time::Instant;
@@ -171,7 +174,8 @@ mod tests {
         let prompt = build_review_prompt(
             "rev-123".to_owned(),
             ActionKind::Click,
-            eval,
+            eval.risk_tier,
+            eval.reason_code,
             Some(&long_unicode),
             DEFAULT_REVIEW_TIMEOUT_MS,
         );
@@ -202,7 +206,8 @@ mod tests {
         let irrev_prompt = build_review_prompt(
             "rev-irrev".to_owned(),
             ActionKind::Click,
-            irrev_eval,
+            irrev_eval.risk_tier,
+            irrev_eval.reason_code,
             Some("Delete"),
             15_000,
         );
@@ -226,7 +231,8 @@ mod tests {
         let ambig_prompt = build_review_prompt(
             "rev-ambig".to_owned(),
             ActionKind::Click,
-            ambig_eval,
+            ambig_eval.risk_tier,
+            ambig_eval.reason_code,
             None,
             15_000,
         );
@@ -342,7 +348,8 @@ mod tests {
             let prompt = build_review_prompt(
                 format!("rev-ff3-{idx}"),
                 ActionKind::Click,
-                eval,
+                eval.risk_tier,
+                eval.reason_code,
                 Some(&label),
                 DEFAULT_REVIEW_TIMEOUT_MS,
             );

@@ -41,12 +41,19 @@ use cua_driver_core::ipc::lanes::{self, Surface};
 
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
-use cua_driver_contract::{ActionEffect, ActuationProfile, OverlayInput, OverlayMode};
+use cua_driver_contract::{
+    ActionEffect, ActionRiskPolicyConfig, ActuationProfile, OverlayInput, OverlayMode,
+    Tier2DecisionKind, Tier2Mode, DEFAULT_TIER2_LOW_RISK_THRESHOLD,
+};
 use cua_driver_core::desktop_state::FocusCleanupError;
 use cua_driver_core::live_telemetry::GuardVerdict;
 use cua_driver_core::pacing::{actuation_timings, ActuationTimings};
 use cua_driver_core::policy_guard::{
     ActionContext, ActionRiskPolicyEngine, ControlMetadata, GuardDisposition, ProcessContext,
+};
+use cua_driver_core::tier2_guard::{
+    combine_tier1_and_tier2, parse_tier2_mode, tier2_mode_as_str, Tier2Error,
+    Tier2GuardWorkerPool, Tier2Input, Tier2RuntimePaths, Tier2WorkerOutcome, GUARD_TIER2_MODE_ENV,
 };
 use cua_driver_core::user_takeover::TakeoverHookCapability;
 use cua_driver_core::window_state_view::{compute_tree_diff, TreeDiffOutcome};
@@ -339,11 +346,14 @@ struct Live {
     takeover_capability: TakeoverHookCapability,
     overlay_sessions: BTreeSet<String>,
     policy_engine: ActionRiskPolicyEngine,
+    tier2_guard: Option<Arc<Tier2GuardWorkerPool>>,
     review_tx: Option<tokio::sync::mpsc::Sender<ReviewRequest>>,
     process_name: Option<String>,
     a11y_baseline: Option<A11yBaseline>,
     #[cfg(test)]
     review_timeout_override: Option<Duration>,
+    #[cfg(test)]
+    telemetry_path_override: Option<std::path::PathBuf>,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
 }
@@ -560,6 +570,70 @@ fn needs_hover_dwell(turn: &Turn, i: usize, foreground: bool) -> bool {
 }
 
 impl Live {
+    fn tier2_mode(&self) -> Tier2Mode {
+        self.policy_engine.config().tier2_mode
+    }
+
+    fn tier2_ready(&self) -> bool {
+        self.tier2_guard.is_some()
+    }
+
+    #[cfg(test)]
+    fn set_tier2_for_test(
+        &mut self,
+        mode: Tier2Mode,
+        pool: Option<Arc<Tier2GuardWorkerPool>>,
+        engine: Option<ActionRiskPolicyEngine>,
+    ) {
+        self.policy_engine = engine.unwrap_or_else(|| {
+            ActionRiskPolicyEngine::compile(ActionRiskPolicyConfig {
+                tier2_mode: mode,
+                ..ActionRiskPolicyConfig::default()
+            })
+            .expect("valid test ActionRiskPolicyConfig")
+        });
+        self.tier2_guard = pool;
+    }
+
+    #[cfg(test)]
+    fn init_tier2_from_paths_for_test(&mut self, mode: Tier2Mode, paths: &Tier2RuntimePaths) {
+        let (engine, pool) = init_guardrail_stack(mode, Some(paths));
+        self.policy_engine = engine;
+        self.tier2_guard = pool;
+    }
+
+    /// Build a compact local A11y snippet around the target control for the
+    /// Tier-2 classifier. Never written into telemetry sinks (FF-3).
+    fn a11y_excerpt_for_tier2(&self, view: &View, action: &program::Action) -> Option<String> {
+        let raw = self
+            .a11y_baseline
+            .as_ref()
+            .filter(|b| b.pid == view.pid && b.window_id == view.window)
+            .map(|b| b.raw_markdown.as_str())?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let target_marker = action.row().map(|idx| format!("[{idx}]"));
+        let slice = if let Some(marker) = &target_marker {
+            if let Some(pos) = lines.iter().position(|line| line.contains(marker.as_str())) {
+                let start = pos.saturating_sub(1);
+                let end = (pos + 2).min(lines.len());
+                &lines[start..end]
+            } else {
+                &lines[..lines.len().min(3)]
+            }
+        } else {
+            &lines[..lines.len().min(3)]
+        };
+        let excerpt = slice
+            .iter()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        (!excerpt.is_empty()).then_some(excerpt)
+    }
+
     // Keep menu routes that may activate a window out of a background
     // session, even if the model constructs the action by hand.
     fn menus(&self) -> bool {
@@ -1283,19 +1357,53 @@ impl Live {
         };
 
         let eval = self.policy_engine.evaluate(&ctx);
+        let tier2_mode = self.policy_engine.config().tier2_mode;
+        let low_risk_threshold = self
+            .tier2_guard
+            .as_ref()
+            .map_or(DEFAULT_TIER2_LOW_RISK_THRESHOLD, |pool| {
+                pool.params().low_risk_threshold
+            });
+
+        let tier2_outcome = if tier2_mode != Tier2Mode::Off && eval.needs_tier2_escalation() {
+            let excerpt = self.a11y_excerpt_for_tier2(view, action);
+            let input = Tier2Input::from_action_context(&ctx, excerpt.as_deref());
+            let timeout = Duration::from_millis(self.policy_engine.config().tier2_timeout_ms);
+            let outcome = match &self.tier2_guard {
+                Some(pool) => pool.evaluate_async(input, timeout).await,
+                None => Tier2WorkerOutcome {
+                    request_id: 0,
+                    decision: Tier2DecisionKind::Unavailable,
+                    score: None,
+                    latency_us: 0,
+                },
+            };
+            Some(outcome)
+        } else {
+            None
+        };
+
+        let combined = combine_tier1_and_tier2(
+            eval,
+            tier2_mode,
+            tier2_outcome.as_ref(),
+            low_risk_threshold,
+        );
         log.mark_policy_checked(Instant::now());
         {
             let outcome = log.outcome_mut();
-            outcome.risk_tier = Some(eval.risk_tier);
-            outcome.guard_tier_invoked = eval.tier_invoked;
+            outcome.risk_tier = Some(combined.risk_tier);
+            outcome.guard_tier_invoked = combined.tier_invoked;
+            outcome.tier2 = combined.tier2_observation;
         }
 
-        match eval.disposition {
+        match combined.disposition {
             GuardDisposition::Allow => {
                 log.outcome_mut().guard_verdict = Some(GuardVerdict::Allow);
                 Ok(Duration::ZERO)
             }
-            GuardDisposition::RequireReview { .. } | GuardDisposition::EscalateToTier2 { .. } => {
+            GuardDisposition::RequireReview { reason_code }
+            | GuardDisposition::EscalateToTier2 { reason_code } => {
                 let Some(review_tx) = &self.review_tx else {
                     log.outcome_mut().guard_verdict = Some(GuardVerdict::Blocked);
                     log.set_error_code("review_unavailable");
@@ -1330,7 +1438,8 @@ impl Live {
                 let prompt = review::build_review_prompt(
                     review_id,
                     action_kind,
-                    eval,
+                    combined.risk_tier,
+                    reason_code,
                     prompt_label.as_deref(),
                     u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 );
@@ -1856,6 +1965,86 @@ async fn close(camera: &mut Option<Camera>) {
     }
 }
 
+fn tier2_mode_rank(mode: Tier2Mode) -> u8 {
+    match mode {
+        Tier2Mode::Off => 0,
+        Tier2Mode::Shadow => 1,
+        Tier2Mode::Enforce => 2,
+    }
+}
+
+fn resolve_session_tier2_mode(copilot: bool, requested: Option<Tier2Mode>) -> Tier2Mode {
+    if !copilot {
+        return Tier2Mode::Off;
+    }
+    let env_mode = std::env::var(GUARD_TIER2_MODE_ENV)
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+        .and_then(|raw| match parse_tier2_mode(&raw) {
+            Ok(mode) => Some(mode),
+            Err(_) => {
+                tracing::warn!(
+                    env = GUARD_TIER2_MODE_ENV,
+                    "invalid Tier-2 guardrail mode in environment; failing closed to enforce"
+                );
+                Some(Tier2Mode::Enforce)
+            }
+        })
+        .unwrap_or(Tier2Mode::Off);
+    let requested_mode = requested.unwrap_or(Tier2Mode::Off);
+    if tier2_mode_rank(requested_mode) >= tier2_mode_rank(env_mode) {
+        requested_mode
+    } else {
+        env_mode
+    }
+}
+
+fn tier2_init_error_code(err: &Tier2Error) -> &'static str {
+    match err {
+        Tier2Error::InvalidManifestContract(_) => "invalid_manifest_contract",
+        Tier2Error::Io { .. } => "artifact_io_error",
+        Tier2Error::InvalidManifestJson(_) => "invalid_manifest_json",
+        Tier2Error::UnsafePath { reason, .. } => reason,
+        Tier2Error::Sha256Mismatch { artifact, .. } => artifact,
+        Tier2Error::InvalidLogits { .. } => "invalid_logits",
+        Tier2Error::InferenceFailed(_) => "inference_failed",
+        Tier2Error::Unavailable(_) => "runtime_unavailable",
+    }
+}
+
+fn init_guardrail_stack(
+    tier2_mode: Tier2Mode,
+    paths: Option<&Tier2RuntimePaths>,
+) -> (ActionRiskPolicyEngine, Option<Arc<Tier2GuardWorkerPool>>) {
+    if tier2_mode == Tier2Mode::Off {
+        return (ActionRiskPolicyEngine::default_copilot(), None);
+    }
+    let config = ActionRiskPolicyConfig {
+        tier2_mode,
+        ..ActionRiskPolicyConfig::default()
+    };
+    let timeout = Duration::from_millis(config.tier2_timeout_ms);
+    let engine = ActionRiskPolicyEngine::compile(config).unwrap_or_else(|_| {
+        tracing::warn!(
+            "Tier-1 ActionRiskPolicyConfig failed to compile; using fail-closed fallback"
+        );
+        ActionRiskPolicyEngine::fail_closed_fallback()
+    });
+    let pool = match Tier2GuardWorkerPool::from_env_or_paths(paths, timeout) {
+        Ok(pool) => Some(Arc::new(pool)),
+        Err(err) => {
+            // Zero-PII diagnostic: log only static mode & reason code, never paths or UI text.
+            tracing::warn!(
+                tier2_mode = tier2_mode_as_str(tier2_mode),
+                reason = tier2_init_error_code(&err),
+                "Tier-2 guardrail runtime unavailable; session stays up and Enforce will fail closed to ReviewPause"
+            );
+            None
+        }
+    };
+    (engine, pool)
+}
+
 /// Serve the live surface on stdio, over a runtime this process owns:
 /// `computer` for `cua-driver mcp --pid`, or the packed desktop surface. The
 /// target is bound before `open` compiles policy and starts the runtime.
@@ -1868,7 +2057,12 @@ pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, grant.pid.is_some(), grant.copilot))
+    rt.block_on(session(
+        driver,
+        grant.pid.is_some(),
+        grant.copilot,
+        grant.tier2_mode,
+    ))
 }
 
 #[cfg(test)]
@@ -1876,11 +2070,23 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
     new_session_with_copilot(driver, scoped, false)
 }
 
+#[cfg(test)]
 fn new_session_with_copilot(
     driver: Driver,
     scoped: bool,
     copilot: bool,
 ) -> (Live, preview::Viewer) {
+    new_session_with_tier2(driver, scoped, copilot, None)
+}
+
+fn new_session_with_tier2(
+    driver: Driver,
+    scoped: bool,
+    copilot: bool,
+    requested_tier2_mode: Option<Tier2Mode>,
+) -> (Live, preview::Viewer) {
+    let effective_tier2_mode = resolve_session_tier2_mode(copilot, requested_tier2_mode);
+    let (policy_engine, tier2_guard) = init_guardrail_stack(effective_tier2_mode, None);
     let (preview, viewer) = preview::channel();
     let live = Live {
         preview,
@@ -1901,19 +2107,27 @@ fn new_session_with_copilot(
             },
         },
         overlay_sessions: BTreeSet::new(),
-        policy_engine: ActionRiskPolicyEngine::default_copilot(),
+        policy_engine,
+        tier2_guard,
         review_tx: None,
         process_name: None,
         a11y_baseline: None,
         #[cfg(test)]
         review_timeout_override: None,
+        #[cfg(test)]
+        telemetry_path_override: None,
         #[cfg(feature = "experimental-realtime")]
         push: false,
     };
     (live, viewer)
 }
 
-async fn session(mut driver: Driver, scoped: bool, copilot: bool) -> Result<()> {
+async fn session(
+    mut driver: Driver,
+    scoped: bool,
+    copilot: bool,
+    tier2_mode: Option<Tier2Mode>,
+) -> Result<()> {
     // The desktop surface routes browser and unlisted registry calls
     // through the same transport session.
     let desktop = if scoped {
@@ -1923,7 +2137,7 @@ async fn session(mut driver: Driver, scoped: bool, copilot: bool) -> Result<()> 
         driver.transport = Some(desktop.transport().into());
         Some(desktop)
     };
-    let (mut live, viewer) = new_session_with_copilot(driver, scoped, copilot);
+    let (mut live, viewer) = new_session_with_tier2(driver, scoped, copilot, tier2_mode);
     let result = transport::serve(&mut live, viewer, desktop.as_ref()).await;
     live.driver.sdk.shutdown().await?;
     result
@@ -1977,7 +2191,8 @@ where
     lanes::acknowledge(&mut writer, &session, &frames).await?;
     let mut driver = Driver::new(driver, target, grant);
     driver.transport = transport.map(Into::into);
-    let (mut live, viewer) = new_session_with_copilot(driver, scoped, grant.copilot);
+    let (mut live, viewer) =
+        new_session_with_tier2(driver, scoped, grant.copilot, grant.tier2_mode);
     transport::serve_io(
         &mut live,
         viewer,

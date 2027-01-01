@@ -44,6 +44,8 @@ default = []
 # Opt-in display-only frame push, structural interrupts and direct cursor
 # motion. The live core and its MCP surfaces ship in the default build.
 experimental-realtime = []
+# Optional dynamic ONNX Runtime backend for Phase 2B Tier-2 guardrails.
+tier2-onnx = ["cua-driver-core/tier2-onnx"]
 
 [dev-dependencies]
 jsonschema = { version = "0.46", default-features = false }

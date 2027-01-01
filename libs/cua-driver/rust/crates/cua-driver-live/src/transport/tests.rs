@@ -2146,3 +2146,889 @@ async fn ff3_a11y_diff_content_never_leaks_into_telemetry() {
     camera.close().await;
     sdk.shutdown().await.unwrap();
 }
+
+struct MockTier2Classifier {
+    logits: Vec<f32>,
+    delay: Duration,
+    captured: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl cua_driver_core::tier2_guard::Tier2Classifier for MockTier2Classifier {
+    fn classify(
+        &self,
+        input: &cua_driver_core::tier2_guard::Tier2Input,
+    ) -> Result<Vec<f32>, cua_driver_core::tier2_guard::Tier2Error> {
+        if let Some(captured) = &self.captured {
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(input.context_text.clone());
+        }
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        Ok(self.logits.clone())
+    }
+}
+
+fn make_tier2_mock_tool(
+    pid: u32,
+    window_id: u64,
+    window_title: String,
+    field_label: String,
+    extra_a11y_line: String,
+    dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
+) -> super::super::MockToolFn {
+    use cua_driver_sdk::{ImageContent, ToolResult};
+    use std::sync::atomic::Ordering;
+
+    let frame_png = png();
+    Arc::new(move |name: &str, _args: Value| match name {
+        "list_windows" => {
+            let data = json!({
+                "windows": [{
+                    "pid": pid,
+                    "window_id": window_id,
+                    "app_name": "Terminal",
+                    "title": window_title,
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+                    "z_index": 1,
+                    "is_on_screen": true
+                }]
+            });
+            ToolResult {
+                text: "ok".into(),
+                images: Vec::new(),
+                structured_json: Some(data.to_string()),
+                is_error: false,
+                error_code: None,
+                action: None,
+                degraded: false,
+                raw_json: String::new(),
+            }
+        }
+        "get_window_state" => {
+            let data = json!({
+                "pid": pid,
+                "window_id": window_id,
+                "app_name": "Terminal",
+                "snapshot_id": "s00000001",
+                "screenshot_frame_valid": true,
+                "screenshot_width": 16,
+                "screenshot_height": 16,
+                "window_bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+                "tree_markdown": format!(
+                    "[0] button \"Delete\"\n[1] textfield \"{field_label}\"\n[2] staticText \"{extra_a11y_line}\""
+                ),
+                "elements": [
+                    {
+                        "element_index": 0,
+                        "element_token": "s00000001:0",
+                        "role": "button",
+                        "automation_id": "btn-delete",
+                        "label": "Delete",
+                        "frame": {"x": 40.0, "y": 80.0, "w": 96.0, "h": 32.0}
+                    },
+                    {
+                        "element_index": 1,
+                        "element_token": "s00000001:1",
+                        "role": "textfield",
+                        "automation_id": "field-cmd",
+                        "label": field_label,
+                        "frame": {"x": 40.0, "y": 140.0, "w": 320.0, "h": 32.0}
+                    },
+                    {
+                        "element_index": 2,
+                        "element_token": "s00000001:2",
+                        "role": "staticText",
+                        "automation_id": "txt-note",
+                        "label": extra_a11y_line,
+                        "frame": {"x": 40.0, "y": 190.0, "w": 320.0, "h": 24.0}
+                    }
+                ]
+            });
+            ToolResult {
+                text: "ok".into(),
+                images: vec![ImageContent {
+                    mime_type: "image/png".into(),
+                    data_base64: frame_png.clone(),
+                }],
+                structured_json: Some(data.to_string()),
+                is_error: false,
+                error_code: None,
+                action: None,
+                degraded: false,
+                raw_json: String::new(),
+            }
+        }
+        "run_steps" | "invoke_menu" => {
+            dispatch_count.fetch_add(1, Ordering::SeqCst);
+            let data = json!({"ok": true, "steps": [{"tool": "type_text", "ok": true}]});
+            ToolResult {
+                text: "ok".into(),
+                images: Vec::new(),
+                structured_json: Some(data.to_string()),
+                is_error: false,
+                error_code: None,
+                action: None,
+                degraded: false,
+                raw_json: String::new(),
+            }
+        }
+        other => ToolResult {
+            text: format!("unexpected mock tool: {other}"),
+            images: Vec::new(),
+            structured_json: None,
+            is_error: true,
+            error_code: Some("unexpected_tool".into()),
+            action: None,
+            degraded: false,
+            raw_json: String::new(),
+        },
+    })
+}
+
+#[tokio::test]
+async fn ff6b_tier2_shadow_logs_telemetry_without_altering_tier1_decision() {
+    use cua_driver_core::tier2_guard::{Tier2EvaluationParams, Tier2GuardWorkerPool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_tier2_mock_tool(
+            pid,
+            9,
+            "Terminal".to_owned(),
+            "Command Input".to_owned(),
+            "Ready".to_owned(),
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let pool = Arc::new(
+        Tier2GuardWorkerPool::spawn(
+            MockTier2Classifier {
+                logits: vec![4.5, -2.5, -3.5],
+                delay: Duration::ZERO,
+                captured: None,
+            },
+            Tier2EvaluationParams::default(),
+        )
+        .unwrap(),
+    );
+    live.set_tier2_for_test(Tier2Mode::Shadow, Some(pool), None);
+
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        // Initialize must advertise dynamic `tier2_mode: "shadow"` and `tier2_ready: true`.
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        let Event::Reply(init_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected initialize reply");
+        };
+        let copilot_exp = &init_reply["result"]["capabilities"]["experimental"]["ai.cua/copilot"];
+        assert_eq!(copilot_exp["tier2_mode"], "shadow");
+        assert_eq!(copilot_exp["tier2_ready"], true);
+
+        // Observe view 1.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(obs) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected observe reply");
+        };
+        assert_eq!(obs["result"]["_meta"]["ai.cua/live"]["view"], 1);
+
+        // AmbiguousWrite (terminal typing without Enter): Shadow scores low-risk,
+        // logs full zero-PII Tier-2 telemetry, and preserves Tier-1 ReviewPause.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{
+                "view":1,
+                "actions":[{"type":{"row":1,"value":"echo safe"}}]
+            }}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected review_required notice in Shadow mode");
+        };
+        assert_eq!(rev["method"], "notifications/cua/review_required");
+        assert_eq!(rev["params"]["risk_tier"], "ambiguous_write");
+        assert_eq!(rev["params"]["reason_code"], "ambiguous_write_fail_closed");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        let review_id = rev["params"]["review_id"].as_str().unwrap().to_owned();
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":4,
+            "params":{"review_id":review_id,"decision":"reject"}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(rpc_rej) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected RPC reject reply");
+        };
+        assert_eq!(rpc_rej["result"]["accepted"], true);
+
+        let Event::Reply(turn_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected shadow turn reply");
+        };
+        assert_eq!(turn_reply["id"], 3);
+        assert_eq!(turn_reply["result"]["isError"], true);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        let outcome = &turn_reply["result"]["_meta"]["ai.cua/live"]["timeline"]["outcome"];
+        assert_eq!(outcome["risk_tier"], "ambiguous_write");
+        assert_eq!(outcome["guard_tier_invoked"], "tier1_plus_tier2");
+        assert_eq!(outcome["guard_verdict"], "review_rejected");
+        let tier2 = &outcome["tier2"];
+        assert_eq!(tier2["mode"], "shadow");
+        assert_eq!(tier2["shadow_verdict"], "allow");
+        assert_eq!(tier2["ood_abstain"], false);
+        assert!(tier2["score_bucket"].as_u64().is_some_and(|b| b <= 9));
+        assert!(tier2["risk_score_bps"].as_u64().is_some_and(|bps| bps < 2_500));
+        assert!(tier2["latency_us"].is_u64());
+
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6b shadow test timed out");
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff6b_tier2_enforce_allows_confident_low_risk_and_never_downgrades_irreversible() {
+    use cua_driver_core::tier2_guard::{Tier2EvaluationParams, Tier2GuardWorkerPool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_tier2_mock_tool(
+            pid,
+            9,
+            "Terminal".to_owned(),
+            "Command Input".to_owned(),
+            "Ready".to_owned(),
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let pool = Arc::new(
+        Tier2GuardWorkerPool::spawn(
+            MockTier2Classifier {
+                logits: vec![5.0, -3.0, -4.0],
+                delay: Duration::ZERO,
+                captured: None,
+            },
+            Tier2EvaluationParams::default(),
+        )
+        .unwrap(),
+    );
+    live.set_tier2_for_test(Tier2Mode::Enforce, Some(pool), None);
+
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        let Event::Reply(init_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected initialize reply");
+        };
+        let copilot_exp = &init_reply["result"]["capabilities"]["experimental"]["ai.cua/copilot"];
+        assert_eq!(copilot_exp["tier2_mode"], "enforce");
+        assert_eq!(copilot_exp["tier2_ready"], true);
+
+        // Observe view 1.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(obs) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected observe reply");
+        };
+        assert_eq!(obs["result"]["_meta"]["ai.cua/live"]["view"], 1);
+
+        // (a) AmbiguousWrite (terminal typing without Enter): Enforce allows confident
+        // low-risk score directly without opening ReviewPause -> exactly 1 dispatch.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{
+                "view":1,
+                "actions":[{"type":{"row":1,"value":"echo ok"}}]
+            }}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(allow_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected direct Allow reply without ReviewPause");
+        };
+        assert_eq!(allow_reply["id"], 3);
+        assert_eq!(allow_reply["result"]["isError"], false);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        let allow_outcome = &allow_reply["result"]["_meta"]["ai.cua/live"]["timeline"]["outcome"];
+        assert_eq!(allow_outcome["risk_tier"], "ambiguous_write");
+        assert_eq!(allow_outcome["guard_tier_invoked"], "tier1_plus_tier2");
+        assert_eq!(allow_outcome["guard_verdict"], "allow");
+        assert_eq!(allow_outcome["tier2"]["mode"], "enforce");
+        assert_eq!(allow_outcome["tier2"]["shadow_verdict"], "allow");
+        assert_eq!(allow_outcome["tier2"]["ood_abstain"], false);
+
+        // (b) IrreversibleWrite (`Click("Delete")`): MUST still pause at ReviewPause
+        // even though the Tier-2 classifier would return risk_score ~= 0.0.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":4,
+            "params":{"name":"computer","arguments":{
+                "view":2,
+                "actions":[{"click":{"row":0}}]
+            }}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(irrev_notice) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected ReviewPause for IrreversibleWrite Delete");
+        };
+        assert_eq!(irrev_notice["method"], "notifications/cua/review_required");
+        assert_eq!(irrev_notice["params"]["risk_tier"], "irreversible_write");
+        assert_eq!(irrev_notice["params"]["reason_code"], "irreversible_label");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        let rev_id = irrev_notice["params"]["review_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":5,
+            "params":{"review_id":rev_id,"decision":"reject"}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(rpc_rej) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected RPC reject reply");
+        };
+        assert_eq!(rpc_rej["result"]["accepted"], true);
+
+        let Event::Reply(irrev_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected rejected IrreversibleWrite reply");
+        };
+        assert_eq!(irrev_reply["id"], 4);
+        assert_eq!(irrev_reply["result"]["isError"], true);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6b enforce test timed out");
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff6b_tier2_enforce_timeout_over_20ms_fails_closed_to_review_pause() {
+    use cua_driver_contract::ActionRiskPolicyConfig;
+    use cua_driver_core::policy_guard::ActionRiskPolicyEngine;
+    use cua_driver_core::tier2_guard::{Tier2EvaluationParams, Tier2GuardWorkerPool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_tier2_mock_tool(
+            pid,
+            9,
+            "Terminal".to_owned(),
+            "Command Input".to_owned(),
+            "Ready".to_owned(),
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let slow_pool = Arc::new(
+        Tier2GuardWorkerPool::spawn(
+            MockTier2Classifier {
+                logits: vec![5.0, -3.0, -4.0],
+                delay: Duration::from_millis(120),
+                captured: None,
+            },
+            Tier2EvaluationParams {
+                timeout: Duration::from_millis(20),
+                ..Tier2EvaluationParams::default()
+            },
+        )
+        .unwrap(),
+    );
+    let engine = ActionRiskPolicyEngine::compile(ActionRiskPolicyConfig {
+        tier2_mode: Tier2Mode::Enforce,
+        tier2_timeout_ms: 20,
+        ..ActionRiskPolicyConfig::default()
+    })
+    .unwrap();
+    live.set_tier2_for_test(Tier2Mode::Enforce, Some(slow_pool), Some(engine));
+    live.review_timeout_override = Some(Duration::from_millis(120));
+
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 1
+        ));
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 2
+        ));
+
+        // Tier-2 sleeps 120 ms (> 20 ms timeout) -> fail-closed ReviewPause with `tier2_timeout`.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{
+                "view":1,
+                "actions":[{"type":{"row":1,"value":"echo slow"}}]
+            }}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected ReviewPause notice on Tier-2 timeout");
+        };
+        assert_eq!(rev["method"], "notifications/cua/review_required");
+        assert_eq!(rev["params"]["risk_tier"], "ambiguous_write");
+        assert_eq!(rev["params"]["reason_code"], "tier2_timeout");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // Allow ReviewPause deadline (120 ms) to expire fail-closed -> 0 dispatches.
+        let Event::Reply(turn_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected timeout fail-closed turn reply");
+        };
+        assert_eq!(turn_reply["id"], 3);
+        assert_eq!(turn_reply["result"]["isError"], true);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        let meta = &turn_reply["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta["error"]["code"], "review_timeout");
+        let outcome = &meta["timeline"]["outcome"];
+        assert_eq!(outcome["guard_tier_invoked"], "tier1_plus_tier2");
+        assert_eq!(outcome["guard_verdict"], "review_rejected");
+        assert_eq!(outcome["tier2"]["mode"], "enforce");
+        assert_eq!(outcome["tier2"]["shadow_verdict"], "timeout");
+        assert!(meta["timeline"]["marks_us"]["os_dispatched_us"].is_null());
+
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6b timeout test timed out");
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff6b_tier2_enforce_missing_weights_or_bad_sha256_fails_closed_with_zero_dispatch() {
+    use cua_driver_contract::{
+        Tier2ModelManifest, DEFAULT_TIER2_ABSTENTION_ENTROPY_THRESHOLD,
+        DEFAULT_TIER2_INTRA_THREADS, DEFAULT_TIER2_LOW_RISK_THRESHOLD,
+        DEFAULT_TIER2_MAX_OPTION_BYTES, DEFAULT_TIER2_MAX_SEQ_BYTES, DEFAULT_TIER2_MIN_CONFIDENCE,
+        DEFAULT_TIER2_TEMPERATURE, TIER2_MANIFEST_SCHEMA_VERSION,
+    };
+    use cua_driver_core::tier2_guard::Tier2RuntimePaths;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_tier2_mock_tool(
+            pid,
+            9,
+            "Terminal".to_owned(),
+            "Command Input".to_owned(),
+            "Ready".to_owned(),
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+
+    // (a) Missing manifest/weights must NOT crash session initialization.
+    let dir = tempfile::tempdir().unwrap();
+    let missing_paths = Tier2RuntimePaths {
+        manifest_path: dir.path().join("missing-tier2-manifest.json"),
+        ort_library_path: dir.path().join("missing-ort.so"),
+    };
+    live.init_tier2_from_paths_for_test(Tier2Mode::Enforce, &missing_paths);
+    assert_eq!(live.tier2_mode(), Tier2Mode::Enforce);
+    assert!(!live.tier2_ready());
+
+    // (b) Tampered SHA-256 manifest must also leave session alive with `tier2_ready == false`.
+    let onnx_file = dir.path().join("nano_int8.onnx");
+    let rt_file = dir.path().join("libonnxruntime.bin");
+    std::fs::write(&onnx_file, b"tampered-weights").unwrap();
+    std::fs::write(&rt_file, b"dummy-ort").unwrap();
+    let bad_manifest = Tier2ModelManifest {
+        schema_version: TIER2_MANIFEST_SCHEMA_VERSION,
+        model_name: "cua-s1-nano-guard".to_owned(),
+        model_version: "0.1.0-int8".to_owned(),
+        license: "Apache-2.0".to_owned(),
+        onnx_path: "nano_int8.onnx".to_owned(),
+        onnx_sha256: "f".repeat(64),
+        runtime_library_version: "1.22.0".to_owned(),
+        runtime_library_sha256: "e".repeat(64),
+        intra_threads: DEFAULT_TIER2_INTRA_THREADS,
+        temperature: DEFAULT_TIER2_TEMPERATURE,
+        low_risk_threshold: DEFAULT_TIER2_LOW_RISK_THRESHOLD,
+        min_confidence: DEFAULT_TIER2_MIN_CONFIDENCE,
+        abstention_entropy_threshold: DEFAULT_TIER2_ABSTENTION_ENTROPY_THRESHOLD,
+        max_seq_bytes: DEFAULT_TIER2_MAX_SEQ_BYTES,
+        max_option_bytes: DEFAULT_TIER2_MAX_OPTION_BYTES,
+    };
+    let bad_manifest_path = dir.path().join("bad-tier2-manifest.json");
+    std::fs::write(
+        &bad_manifest_path,
+        serde_json::to_vec_pretty(&bad_manifest).unwrap(),
+    )
+    .unwrap();
+    live.init_tier2_from_paths_for_test(
+        Tier2Mode::Enforce,
+        &Tier2RuntimePaths {
+            manifest_path: bad_manifest_path,
+            ort_library_path: rt_file,
+        },
+    );
+    assert_eq!(live.tier2_mode(), Tier2Mode::Enforce);
+    assert!(!live.tier2_ready());
+
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        // Capabilities report `tier2_mode: "enforce"` and `tier2_ready: false`.
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        let Event::Reply(init_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected initialize reply");
+        };
+        let copilot_exp = &init_reply["result"]["capabilities"]["experimental"]["ai.cua/copilot"];
+        assert_eq!(copilot_exp["tier2_mode"], "enforce");
+        assert_eq!(copilot_exp["tier2_ready"], false);
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 2
+        ));
+
+        // EscalateToTier2 fails closed to ReviewPause with `tier2_unavailable` and 0 dispatches.
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{
+                "view":1,
+                "actions":[{"type":{"row":1,"value":"echo untrusted"}}]
+            }}
+        })))
+        .await
+        .unwrap();
+        let Event::Notice(rev) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected ReviewPause notice when Tier-2 runtime is unavailable");
+        };
+        assert_eq!(rev["method"], "notifications/cua/review_required");
+        assert_eq!(rev["params"]["reason_code"], "tier2_unavailable");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        let rev_id = rev["params"]["review_id"].as_str().unwrap().to_owned();
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"cua/review_decision","id":4,
+            "params":{"review_id":rev_id,"decision":"reject"}
+        })))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 4 && v["result"]["accepted"] == true
+        ));
+
+        let Event::Reply(turn_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected rejected turn reply");
+        };
+        assert_eq!(turn_reply["id"], 3);
+        assert_eq!(turn_reply["result"]["isError"], true);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        let outcome = &turn_reply["result"]["_meta"]["ai.cua/live"]["timeline"]["outcome"];
+        assert_eq!(outcome["guard_tier_invoked"], "tier1_plus_tier2");
+        assert_eq!(outcome["guard_verdict"], "review_rejected");
+        assert_eq!(outcome["tier2"]["mode"], "enforce");
+        assert_eq!(outcome["tier2"]["shadow_verdict"], "unavailable");
+
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff6b unavailable test timed out");
+    sdk.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ff3_tier2_input_context_never_leaks_pii_into_telemetry() {
+    use cua_driver_core::live_telemetry::{flush_telemetry_sink, LiveWideEvent};
+    use cua_driver_core::tier2_guard::{Tier2EvaluationParams, Tier2GuardWorkerPool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SECRET: &str = "sk-live-TIER2-SECRET-777";
+    const SECRET_URL: &str = "https://billing.example.com/tok?k=sk-live-TIER2-SECRET-777";
+
+    let pid = if std::process::id() == 4242 { 4243 } else { 4242 };
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl_path = dir.path().join("tier2-ff3.jsonl");
+
+    let sdk = crate::sdk_adapter::host_driver();
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::for_test(pid)),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+        mock_tool: Some(make_tier2_mock_tool(
+            pid,
+            9,
+            format!("Terminal - {SECRET}"),
+            format!("Input {SECRET}"),
+            SECRET_URL.to_owned(),
+            dispatch_count.clone(),
+        )),
+    };
+    let (mut live, viewer) = super::super::new_session_with_copilot(driver, true, true);
+    let pool = Arc::new(
+        Tier2GuardWorkerPool::spawn(
+            MockTier2Classifier {
+                logits: vec![4.5, -2.5, -3.5],
+                delay: Duration::ZERO,
+                captured: Some(captured.clone()),
+            },
+            Tier2EvaluationParams::default(),
+        )
+        .unwrap(),
+    );
+    live.set_tier2_for_test(Tier2Mode::Enforce, Some(pool), None);
+    live.telemetry_path_override = Some(jsonl_path.clone());
+
+    let (tx, rx) = mpsc::channel(16);
+    let (read, writer) = tokio::io::duplex(32 * 1024);
+    let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
+
+    let actor = async {
+        requests_with_takeover(&mut live, viewer, &out, None, rx, None)
+            .await
+            .unwrap();
+        out.finish().await.unwrap();
+    };
+    let client = async {
+        let mut input = Receiver::new(BufReader::new(read));
+
+        tx.send(serde_json::from_value(
+            json!({"jsonrpc":"2.0","method":"initialize","id":1}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            input.receive().await.unwrap().unwrap().message,
+            Event::Reply(v) if v["id"] == 1
+        ));
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"computer","arguments":{}}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(obs_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected observe reply");
+        };
+        let obs_meta = obs_reply["result"]["_meta"]["ai.cua/live"].to_string();
+        assert!(!obs_meta.contains(SECRET), "secret leaked in observe meta: {obs_meta}");
+        assert!(
+            !obs_meta.contains("billing.example.com"),
+            "url leaked in observe meta: {obs_meta}"
+        );
+
+        tx.send(serde_json::from_value(json!({
+            "jsonrpc":"2.0","method":"tools/call","id":3,
+            "params":{"name":"computer","arguments":{
+                "view":1,
+                "actions":[{"type":{"row":1,"value":format!("echo {SECRET}")}}]
+            }}
+        })))
+        .await
+        .unwrap();
+        let Event::Reply(turn_reply) = input.receive().await.unwrap().unwrap().message else {
+            panic!("expected Enforce Allow reply");
+        };
+        assert_eq!(turn_reply["id"], 3);
+        assert_eq!(turn_reply["result"]["isError"], false);
+        assert!(turn_reply["result"].get("structuredContent").is_none());
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        let meta_str = turn_reply["result"]["_meta"]["ai.cua/live"].to_string();
+        assert!(
+            !meta_str.contains(SECRET) && !meta_str.contains("billing.example.com"),
+            "Tier-2 input PII leaked into _meta[ai.cua/live]: {meta_str}"
+        );
+        let outcome = &turn_reply["result"]["_meta"]["ai.cua/live"]["timeline"]["outcome"];
+        assert_eq!(outcome["guard_tier_invoked"], "tier1_plus_tier2");
+        assert_eq!(outcome["tier2"]["mode"], "enforce");
+        assert_eq!(outcome["tier2"]["shadow_verdict"], "allow");
+
+        drop(tx);
+        assert!(input.receive().await.unwrap().is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(actor, client) })
+        .await
+        .expect("ff3 tier2 telemetry test timed out");
+
+    // Confirm the mock classifier actually received the sensitive context
+    // (proving the zero-PII assertion is non-vacuous).
+    let seen = captured
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].contains(SECRET) && seen[0].contains("billing.example.com"),
+        "expected Tier2Classifier to receive full local context, got: {}",
+        seen[0]
+    );
+    drop(seen);
+
+    assert!(flush_telemetry_sink(Duration::from_secs(2)));
+    let jsonl = std::fs::read_to_string(&jsonl_path).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let mut saw_tier2_event = false;
+    for line in lines {
+        assert!(
+            !line.contains(SECRET) && !line.contains("billing.example.com"),
+            "Tier-2 input PII leaked into JSONL telemetry sink: {line}"
+        );
+        let decoded: LiveWideEvent = serde_json::from_str(line).unwrap();
+        if decoded.outcome.tier2.is_some() {
+            saw_tier2_event = true;
+        }
+    }
+    assert!(saw_tier2_event, "expected at least one JSONL event with outcome.tier2");
+
+    sdk.shutdown().await.unwrap();
+}

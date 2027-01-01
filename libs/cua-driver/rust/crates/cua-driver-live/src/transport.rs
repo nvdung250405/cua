@@ -19,7 +19,7 @@ use crate::{
 };
 use anyhow::Result;
 use cua_driver_contract::{
-    ActuationProfile, OverlayInput, ReviewDecision, SessionArbitrationState,
+    ActuationProfile, OverlayInput, ReviewDecision, SessionArbitrationState, Tier2Mode,
 };
 use cua_driver_core::{
     image_defaults::ImageDefaults,
@@ -30,6 +30,7 @@ use cua_driver_core::{
     live_telemetry::LiveProfile,
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
+    tier2_guard::tier2_mode_as_str,
     user_takeover::{
         monotonic_now_us, ArbitrationDecision, HudBounds, HumanInputEvent, KillSwitchChord,
         ReviewHudGeometry, ReviewInputOutcome, TakeoverArbiter, TakeoverHookCapability,
@@ -441,6 +442,14 @@ fn skill_request(req: &Request) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CopilotCapabilities {
+    takeover: TakeoverHookCapability,
+    actuation_profile: ActuationProfile,
+    tier2_mode: Tier2Mode,
+    tier2_ready: bool,
+}
+
 /// Every request except a tool call. Resource reads see the last published
 /// preview or the compiled-in skill pack and have no access to the actor or
 /// its SDK, so they are served even while a call runs.
@@ -453,7 +462,7 @@ async fn answer(
     desktop: Option<&Desktop>,
     busy: bool,
     era: mcp_wire::ProtocolEra,
-    copilot: Option<(TakeoverHookCapability, ActuationProfile)>,
+    copilot: Option<CopilotCapabilities>,
 ) -> (Response, Option<Value>) {
     if let Some(d) = desktop.filter(|d| d.registry.is_some()) {
         if let Some(reply) = mcp_wire::handle_metadata_request(req, id.clone()) {
@@ -516,16 +525,17 @@ async fn answer(
                 info["capabilities"] = json!({"tools":{},"resources":{"subscribe":true}});
                 info["instructions"] = json!("Use computer for the authorized app.");
             }
-            if let Some((cap, profile)) = copilot {
+            if let Some(cap) = copilot {
                 info["capabilities"]["experimental"] = json!({
                     "ai.cua/copilot": {
                         "profile": "copilot",
-                        "takeover_hook": cap.as_str(),
-                        "actuation_profile": profile,
+                        "takeover_hook": cap.takeover.as_str(),
+                        "actuation_profile": cap.actuation_profile,
                         "overlay": true,
                         "guide_mode": true,
                         "tier1_guard": true,
-                        "tier2_mode": "off",
+                        "tier2_mode": tier2_mode_as_str(cap.tier2_mode),
+                        "tier2_ready": cap.tier2_ready,
                         "review_pause": true,
                     }
                 });
@@ -546,7 +556,7 @@ async fn send_metadata(
     desktop: Option<&Desktop>,
     busy: bool,
     era: mcp_wire::ProtocolEra,
-    copilot: Option<(TakeoverHookCapability, ActuationProfile)>,
+    copilot: Option<CopilotCapabilities>,
 ) -> Result<()> {
     let streaming = viewer.streaming();
     let (reply, notice) = answer(req, id, viewer, tools, desktop, busy, era, copilot).await;
@@ -769,9 +779,12 @@ async fn requests_with_takeover(
             Dispatch::Request(call) | Dispatch::Stop(call) => call,
             _ => continue,
         };
-        let copilot_cap = live
-            .copilot
-            .then_some((live.takeover_capability, live.actuation_profile));
+        let copilot_cap = live.copilot.then_some(CopilotCapabilities {
+            takeover: live.takeover_capability,
+            actuation_profile: live.actuation_profile,
+            tier2_mode: live.tier2_mode(),
+            tier2_ready: live.tier2_ready(),
+        });
         if req.method == "stop" {
             live.stop().await;
             out.epoch(0);
@@ -873,6 +886,10 @@ async fn requests_with_takeover(
         let mut log = Journal::new(total);
         if live.copilot {
             log.set_profile(LiveProfile::RealtimeCopilot);
+        }
+        #[cfg(test)]
+        if let Some(path) = &live.telemetry_path_override {
+            log.set_telemetry_path_override(Some(path.clone()));
         }
         #[cfg(feature = "experimental-realtime")]
         let push = viewer.push;

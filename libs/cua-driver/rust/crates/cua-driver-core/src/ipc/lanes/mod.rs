@@ -64,6 +64,11 @@ pub struct LiveGrant {
     /// and OS-level human-input user-takeover arbitration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot: bool,
+    /// Optional Tier-2 ONNX guardrail mode (`off` | `shadow` | `enforce`).
+    /// Model and runtime library paths are bound strictly at the runtime-owning
+    /// process (`serve` / `mcp --direct`), never sent over IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier2_mode: Option<cua_driver_contract::Tier2Mode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

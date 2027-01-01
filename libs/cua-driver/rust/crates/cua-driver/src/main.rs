@@ -348,6 +348,10 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
         eprintln!("cua-driver: authorization startup error: {error}");
         return Platform::STARTUP_AUTHORIZATION_EXIT;
     }
+    if let Err(error) = options.tier2.resolved_mode() {
+        eprintln!("cua-driver: invalid Tier-2 guardrail configuration: {error}");
+        return Platform::STARTUP_AUTHORIZATION_EXIT;
+    }
     responsibility::reexec_disclaimed_if_needed(socket_lock.as_ref());
     responsibility::warn_if_unbundled();
     let gate =
@@ -407,13 +411,20 @@ fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> b
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
-    if !options.legacy_mcp && !options.text_only && !cua_driver_core::embedded_mode() {
+    let embedded = cua_driver_core::embedded_mode();
+    if !options.legacy_mcp && !options.text_only && !embedded {
         options.resolved_profile().map_err(anyhow::Error::msg)?;
     }
-    let live = options.live();
     // A host-locked session always runs in this process.
     let direct = options.pid.is_some()
         || mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())?;
+    options
+        .validate_tier2_for_mcp(direct, embedded)
+        .map_err(anyhow::Error::msg)?;
+    if direct {
+        options.tier2.export();
+    }
+    let live = options.live();
     let cli::McpOptions {
         socket,
         grants,
@@ -422,7 +433,6 @@ fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
         cursor,
         ..
     } = options;
-    let embedded = cua_driver_core::embedded_mode();
     // Packed-surface options refuse every legacy selector at parse time.
     let packed = live.is_some() || mcp_serves_packed_surface(embedded, legacy_mcp, text_only);
     let live = live.unwrap_or_default();

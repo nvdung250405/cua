@@ -29,6 +29,18 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "tier2-onnx")]
+mod ort_backend;
+#[cfg(feature = "tier2-onnx")]
+pub use ort_backend::OrtTier2Classifier;
+
+/// Environment variable selecting the Tier-2 guardrail mode (`off` | `shadow` | `enforce`).
+pub const GUARD_TIER2_MODE_ENV: &str = "CUA_DRIVER_GUARD_TIER2_MODE";
+/// Environment variable specifying the local `tier2-manifest.json` path.
+pub const GUARD_TIER2_MODEL_ENV: &str = "CUA_DRIVER_GUARD_TIER2_MODEL";
+/// Environment variable specifying the local `libonnxruntime` dynamic library path.
+pub const GUARD_TIER2_ORT_LIB_ENV: &str = "CUA_DRIVER_GUARD_TIER2_ORT_LIB";
+
 /// Canonical closed option strings matching the `cua_s1.nano` safety-gate head.
 pub const TIER2_OPTION_ALLOW: &str = "allow";
 pub const TIER2_OPTION_REVIEW: &str = "review_pause";
@@ -41,6 +53,69 @@ pub const DEFAULT_TIER2_QUEUE_CAPACITY: usize = 4;
 pub const MAX_TIER2_QUEUE_CAPACITY: usize = 32;
 
 const MAX_MANIFEST_FILE_BYTES: u64 = 256 * 1024;
+
+/// Parse a CLI or environment Tier-2 guardrail mode (`off`, `shadow`, or `enforce`).
+pub fn parse_tier2_mode(raw: &str) -> Result<Tier2Mode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(Tier2Mode::Off),
+        "shadow" => Ok(Tier2Mode::Shadow),
+        "enforce" => Ok(Tier2Mode::Enforce),
+        other => Err(format!(
+            "invalid Tier-2 guard mode `{other}`; expected `off`, `shadow`, or `enforce`"
+        )),
+    }
+}
+
+/// Stable lowercase wire/CLI identifier for [`Tier2Mode`].
+pub const fn tier2_mode_as_str(mode: Tier2Mode) -> &'static str {
+    match mode {
+        Tier2Mode::Off => "off",
+        Tier2Mode::Shadow => "shadow",
+        Tier2Mode::Enforce => "enforce",
+    }
+}
+
+/// Local filesystem paths required to initialize a dynamic ONNX Runtime
+/// Tier-2 guardrail session (never fetched over the network).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tier2RuntimePaths {
+    pub manifest_path: PathBuf,
+    pub ort_library_path: PathBuf,
+}
+
+impl Tier2RuntimePaths {
+    /// Read local Tier-2 manifest and ONNX Runtime library paths from
+    /// [`GUARD_TIER2_MODEL_ENV`] and [`GUARD_TIER2_ORT_LIB_ENV`].
+    ///
+    /// Returns `Ok(None)` when neither variable is configured, or
+    /// [`Tier2Error::Unavailable`] when only half of the pair is set.
+    pub fn from_env() -> Result<Option<Self>, Tier2Error> {
+        let model = non_empty_env_path(GUARD_TIER2_MODEL_ENV);
+        let ort_lib = non_empty_env_path(GUARD_TIER2_ORT_LIB_ENV);
+        match (model, ort_lib) {
+            (None, None) => Ok(None),
+            (Some(manifest_path), Some(ort_library_path)) => Ok(Some(Self {
+                manifest_path,
+                ort_library_path,
+            })),
+            (Some(_), None) => Err(Tier2Error::Unavailable(format!(
+                "{GUARD_TIER2_MODEL_ENV} is set without {GUARD_TIER2_ORT_LIB_ENV}"
+            ))),
+            (None, Some(_)) => Err(Tier2Error::Unavailable(format!(
+                "{GUARD_TIER2_ORT_LIB_ENV} is set without {GUARD_TIER2_MODEL_ENV}"
+            ))),
+        }
+    }
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    if raw.is_empty() || raw.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
 
 /// Errors returned while loading, validating, or evaluating a Tier-2 guardrail.
 #[derive(Debug, thiserror::Error)]
@@ -509,6 +584,13 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(feature = "tier2-onnx")]
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    encode_lower_hex(&hasher.finalize())
+}
+
 fn constant_time_hex_eq(expected: &str, actual_lower: &str) -> bool {
     let expected_bytes = expected.as_bytes();
     let actual_bytes = actual_lower.as_bytes();
@@ -702,6 +784,54 @@ impl fmt::Debug for Tier2GuardWorkerPool {
 }
 
 impl Tier2GuardWorkerPool {
+    /// Construct a Tier-2 worker pool from explicit local paths or from
+    /// [`GUARD_TIER2_MODEL_ENV`] + [`GUARD_TIER2_ORT_LIB_ENV`].
+    ///
+    /// Performs zero network I/O. When compiled without the `tier2-onnx`
+    /// feature, still validates local manifest/SHA-256 integrity if paths are
+    /// provided and then returns [`Tier2Error::Unavailable`].
+    pub fn from_env_or_paths(
+        paths: Option<&Tier2RuntimePaths>,
+        timeout: Duration,
+    ) -> Result<Self, Tier2Error> {
+        let owned_paths;
+        let resolved = match paths {
+            Some(explicit) => explicit,
+            None => match Tier2RuntimePaths::from_env()? {
+                Some(from_env) => {
+                    owned_paths = from_env;
+                    &owned_paths
+                }
+                None => {
+                    return Err(Tier2Error::Unavailable(
+                        "Tier-2 model manifest and ONNX Runtime library paths are not configured"
+                            .to_owned(),
+                    ));
+                }
+            },
+        };
+
+        #[cfg(feature = "tier2-onnx")]
+        {
+            let classifier =
+                OrtTier2Classifier::load(&resolved.manifest_path, &resolved.ort_library_path)?;
+            let params = classifier.evaluation_params(timeout);
+            Self::spawn(classifier, params)
+        }
+
+        #[cfg(not(feature = "tier2-onnx"))]
+        {
+            let _ = timeout;
+            let _ = ValidatedTier2Manifest::load(
+                &resolved.manifest_path,
+                Some(&resolved.ort_library_path),
+            )?;
+            Err(Tier2Error::Unavailable(
+                "tier2-onnx feature disabled at compile time".to_owned(),
+            ))
+        }
+    }
+
     /// Spawn a worker pool with the default single OS worker and bounded queue.
     pub fn spawn<C: Tier2Classifier>(
         classifier: C,
@@ -1813,5 +1943,65 @@ mod tests {
         assert_eq!(no_audit_reversible.disposition, GuardDisposition::Allow);
         assert_eq!(no_audit_reversible.tier_invoked, GuardTierInvoked::Tier1);
         assert!(no_audit_reversible.tier2_observation.is_none());
+    }
+
+    #[test]
+    fn parse_tier2_mode_and_from_env_or_paths_fail_closed_cleanly() {
+        assert_eq!(parse_tier2_mode("off"), Ok(Tier2Mode::Off));
+        assert_eq!(parse_tier2_mode("Shadow"), Ok(Tier2Mode::Shadow));
+        assert_eq!(parse_tier2_mode("  ENFORCE "), Ok(Tier2Mode::Enforce));
+        assert!(parse_tier2_mode("").is_err());
+        assert!(parse_tier2_mode("turbo").is_err());
+
+        for mode in [Tier2Mode::Off, Tier2Mode::Shadow, Tier2Mode::Enforce] {
+            assert_eq!(parse_tier2_mode(tier2_mode_as_str(mode)), Ok(mode));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Tier2RuntimePaths {
+            manifest_path: dir.path().join("missing-manifest.json"),
+            ort_library_path: dir.path().join("missing-ort.bin"),
+        };
+        assert!(matches!(
+            Tier2GuardWorkerPool::from_env_or_paths(Some(&missing), Duration::from_millis(20)),
+            Err(Tier2Error::Io { .. })
+        ));
+
+        let onnx_file = dir.path().join("nano_int8.onnx");
+        let rt_file = dir.path().join("libonnxruntime.bin");
+        fs::write(&onnx_file, b"synthetic-onnx-bytes").unwrap();
+        fs::write(&rt_file, b"synthetic-ort-bytes").unwrap();
+        let onnx_hash = sha256_file_hex(&onnx_file).unwrap();
+        let rt_hash = sha256_file_hex(&rt_file).unwrap();
+
+        let bad_manifest = write_manifest_fixture(
+            dir.path(),
+            "nano_int8.onnx",
+            &"0".repeat(64),
+            &rt_hash,
+        );
+        let bad_paths = Tier2RuntimePaths {
+            manifest_path: bad_manifest,
+            ort_library_path: rt_file.clone(),
+        };
+        assert!(matches!(
+            Tier2GuardWorkerPool::from_env_or_paths(Some(&bad_paths), Duration::from_millis(20)),
+            Err(Tier2Error::Sha256Mismatch {
+                artifact: "onnx_model",
+                ..
+            })
+        ));
+
+        // Valid SHA-256 on dummy non-library file fails cleanly with Unavailable
+        // both with default features (`tier2-onnx` disabled) and with `--features tier2-onnx`.
+        let valid_manifest = write_manifest_fixture(dir.path(), "nano_int8.onnx", &onnx_hash, &rt_hash);
+        let valid_paths = Tier2RuntimePaths {
+            manifest_path: valid_manifest,
+            ort_library_path: rt_file,
+        };
+        assert!(matches!(
+            Tier2GuardWorkerPool::from_env_or_paths(Some(&valid_paths), Duration::from_millis(20)),
+            Err(Tier2Error::Unavailable(_))
+        ));
     }
 }

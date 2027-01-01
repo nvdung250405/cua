@@ -87,6 +87,8 @@ default = []
 # Opt-in display-only frame push, structural interrupts and direct cursor
 # motion. The live core and its MCP surfaces ship in the default build.
 experimental-realtime = ["cua-driver-live/experimental-realtime"]
+# Optional dynamic ONNX Runtime backend for Phase 2B Tier-2 guardrails.
+tier2-onnx = ["cua-driver-core/tier2-onnx", "cua-driver-live/tier2-onnx"]
 # GNOME/KDE portal input and PipeWire capture both ship in ordinary Linux
 # releases. The combined name stays as a compatibility alias for downstream
 # builds.
