@@ -3010,16 +3010,18 @@ async fn ff3_tier2_input_context_never_leaks_pii_into_telemetry() {
 
     // Confirm the mock classifier actually received the sensitive context
     // (proving the zero-PII assertion is non-vacuous).
-    let seen = captured
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let seen = {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    };
     assert_eq!(seen.len(), 1);
     assert!(
         seen[0].contains(SECRET) && seen[0].contains("billing.example.com"),
         "expected Tier2Classifier to receive full local context, got: {}",
         seen[0]
     );
-    drop(seen);
 
     assert!(flush_telemetry_sink(Duration::from_secs(2)));
     let jsonl = std::fs::read_to_string(&jsonl_path).unwrap();
